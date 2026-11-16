@@ -28,6 +28,7 @@ import { useAuth } from "../contexts/AuthContext";
 import { db } from "../firebase";
 import { collection, addDoc, doc, setDoc, serverTimestamp } from "firebase/firestore";
 import { LaunchSettings } from "../types";
+import { isDisposableEmail, DISPOSABLE_EMAIL_ERROR } from "../utils/disposableEmails";
 
 // Target date: exactly 90 days from tomorrow (Dec 22, 2026, 00:00:00 GMT+1)
 const DEFAULT_LAUNCH_TARGET_ISO = "2026-12-22T00:00:00+01:00";
@@ -223,6 +224,10 @@ export function ProductLaunchWaitlist({ onGoToStore, launchSettings: propLaunchS
       showToast("Please enter a valid email address.", "error");
       return;
     }
+    if (isDisposableEmail(email)) {
+      showToast(DISPOSABLE_EMAIL_ERROR, "error");
+      return;
+    }
 
     setIsSubmitting(true);
     const passId = `TZ-VIP-${Math.floor(100000 + Math.random() * 900000)}`;
@@ -248,6 +253,10 @@ export function ProductLaunchWaitlist({ onGoToStore, launchSettings: propLaunchS
       });
 
       const resData = await response.json();
+      if (!response.ok || !resData?.success) {
+        showToast(resData?.message || "Unable to join waitlist. Please check your details.", "error");
+        return;
+      }
       const finalPassId = resData?.vipPassId || passId;
       const finalPassData = { ...passData, id: finalPassId };
 

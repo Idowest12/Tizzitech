@@ -8,6 +8,7 @@ import { PaystackService } from '../services/paystack';
 import { CartItem, Order } from '../types';
 import { doc, getDoc, collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '../firebase';
+import { isDisposableEmail, DISPOSABLE_EMAIL_ERROR } from '../utils/disposableEmails';
 
 interface CheckoutViewProps {
   cart: CartItem[];
@@ -186,157 +187,263 @@ export function CheckoutView({ cart, hasPastOrders, onComplete, onCancel, delive
   }, [step]);
 
   const [verifiedPaymentRef, setVerifiedPaymentRef] = useState<string | null>(null);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [processingStatusText, setProcessingStatusText] = useState('');
 
   const handleConfirmOrder = async (paymentRef?: string) => {
-    setIsSuccess(true);
+    setIsProcessing(true);
     setErrorMessage('');
-    
     const activePaymentRef = paymentRef || verifiedPaymentRef || null;
     const address = `${streetAddress}, ${city}, ${lga}, ${stateLocation}` || 'Lagos Deliveries, Lagos, Nigeria';
-    
-    const checkoutPayload = {
-      fullname,
-      email: emailAddress,
-      address,
-      paymentOption,
-      paymentReference: activePaymentRef,
-      total,
-      items: cart.map(item => ({ id: item.id, price: item.price, quantity: item.quantity, name: item.name })),
-      userId: user?.uid || null
-    };
+    const activeToken = localStorage.getItem('authToken') || sessionStorage.getItem('tizzitech_token') || localStorage.getItem('tizzitech_token');
 
-    console.log('[CheckoutFlow] [ORDER_CONFIRM_START]', {
-      timestamp: new Date().toISOString(),
-      orderTotal: total,
-      paymentOption,
-      paymentReference: activePaymentRef,
-      itemCount: cart.length,
-      itemsSummary: cart.map(i => ({ id: i.id, name: i.name, price: i.price, qty: i.quantity })),
-      customerEmail: emailAddress
-    });
-    
     try {
-      const activeToken = localStorage.getItem('authToken') || sessionStorage.getItem('tizzitech_token') || localStorage.getItem('tizzitech_token');
-      const reqStart = performance.now();
-      
-      const response = await fetch('/api/orders', {
+      const cartPayload = cart.map(item => ({
+        productId: item.id,
+        quantity: item.quantity
+      }));
+
+      const res = await fetch('/api/orders', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           ...(activeToken ? { 'Authorization': `Bearer ${activeToken}` } : {})
         },
-        body: JSON.stringify(checkoutPayload)
+        body: JSON.stringify({
+          fullname,
+          email: emailAddress,
+          address,
+          lga,
+          couponCode: appliedCoupon?.code || couponCode || null,
+          paymentOption: activePaymentRef ? 'payonline' : paymentOption,
+          paymentReference: activePaymentRef,
+          items: cartPayload,
+          userId: user?.uid || null
+        })
       });
 
-      const elapsed = Math.round(performance.now() - reqStart);
-      const data = await response.json();
-
-      console.log('[CheckoutFlow] [ORDER_CONFIRM_RESPONSE]', {
-        httpStatus: response.status,
-        elapsedMs: elapsed,
-        success: data.success,
-        orderId: data.orderId,
-        orderStatus: data.status,
-        message: data.message
-      });
-
-      if (!response.ok || !data.success) {
-        throw new Error(data.message || 'Failed to place order via server.');
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.message || 'Failed to confirm order via server.');
       }
 
-      const orderId = data.orderId;
+      if (saveAddress && updateProfile) {
+        updateProfile({ phone: phoneNumber, address: streetAddress, city, stateLocation, lga }).catch(console.error);
+      }
 
-      if (saveAddress && updateProfile) { try { await updateProfile({ phone: phoneNumber, address: streetAddress, city, stateLocation, lga }); } catch (e) { console.error("Failed to save address to profile", e); } }
       const newOrder: Order = {
-        id: orderId,
+        id: data.orderId,
         items: [...cart],
-        total,
+        total: data.total || total,
         status: data.status || 'Confirmed',
         orderDate: new Date(),
-        expectedDeliveryDate: data.expectedDeliveryDate ? new Date(data.expectedDeliveryDate) : new Date(Date.now() + 3*24*60*60*1000),
+        expectedDeliveryDate: data.expectedDeliveryDate ? new Date(data.expectedDeliveryDate) : new Date(Date.now() + 3 * 24 * 60 * 60 * 1000),
         address
       };
 
-      console.log('[CheckoutFlow] [ORDER_CONFIRM_COMPLETE]', {
-        orderId,
-        total,
-        itemCount: newOrder.items.length
-      });
-
+      setIsSuccess(true);
+      setIsProcessing(false);
       setTimeout(() => {
         onComplete(newOrder);
         setIsSuccess(false);
         setStep(1);
       }, 1500);
     } catch (err: any) {
-      let errMsg = err.message || 'Failed to place order.';
-      try {
-        const parsed = JSON.parse(errMsg);
-        if (parsed.message) errMsg = parsed.message;
-      } catch(e) {}
-
-      console.error('[CheckoutFlow] [ORDER_CONFIRM_ERROR]', {
-        error: errMsg,
-        paymentReference: activePaymentRef,
-        itemIds: cart.map(i => i.id),
-        total,
-        timestamp: new Date().toISOString()
-      });
-      
-      setErrorMessage(errMsg);
-      setIsSuccess(false);
+      setErrorMessage(err.message || 'Failed to confirm order.');
+      setIsProcessing(false);
     }
   };
 
-  const handleNextStep = (e: React.FormEvent) => {
+  const handleNextStep = async (e: React.FormEvent) => {
     e.preventDefault();
+    setErrorMessage('');
+    if (step === 1 && isDisposableEmail(emailAddress)) {
+      setErrorMessage(DISPOSABLE_EMAIL_ERROR);
+      return;
+    }
     if (step < 3) {
       console.log(`[CheckoutFlow] [STEP_PROGRESSION] Moving from Step ${step} to Step ${step + 1}`);
       setStep(step + 1);
       return;
     }
     
-    console.log('[CheckoutFlow] [PAYMENT_INITIATE]', {
-      step: 3,
-      paymentOption,
-      total,
-      reference: paystackConfig.reference,
-      customerEmail: emailAddress,
-      cartCount: cart.length
-    });
+    setIsProcessing(true);
+    setErrorMessage('');
+    const activeToken = localStorage.getItem('authToken') || sessionStorage.getItem('tizzitech_token') || localStorage.getItem('tizzitech_token');
+    const address = `${streetAddress}, ${city}, ${lga}, ${stateLocation}` || 'Lagos Deliveries, Lagos, Nigeria';
+    
+    // Phase 2: Send ONLY product IDs and quantities (Server authoritatively fetches real prices, stock, and calculates total)
+    const cartPayload = cart.map(item => ({
+      productId: item.id,
+      quantity: item.quantity
+    }));
 
     if (paymentOption === 'payonline') {
-      initializePayment({
-        onSuccess: async (reference: any) => {
-          const refString = reference?.reference || reference?.trxref || '';
-          console.log('[CheckoutFlow] [PAYSTACK_SUCCESS_CALLBACK]', {
-            reference: refString,
-            rawReferenceObject: reference,
-            timestamp: new Date().toISOString()
-          });
-          setVerifiedPaymentRef(refString);
-          const verifyResult = await PaystackService.verifyTransaction(refString);
-          console.log('[CheckoutFlow] [PAYSTACK_VERIFY_OUTCOME]', {
-            reference: refString,
-            verified: verifyResult.success,
-            message: verifyResult.message
-          });
-          if (verifyResult.success) {
-            handleConfirmOrder(refString);
-          } else {
-            setErrorMessage('Payment verification note: ' + (verifyResult.message || 'Please click Retry Confirmation below to link your order.'));
-          }
-        },
-        onClose: () => {
-          console.log('[CheckoutFlow] [PAYSTACK_MODAL_CLOSED]', {
-            reference: paystackConfig.reference,
-            timestamp: new Date().toISOString()
-          });
+      try {
+        setProcessingStatusText('Initializing secure transaction with server...');
+        console.log('[CheckoutFlow] [INITIATE_PAYONLINE_ORDER]', {
+          itemCount: cartPayload.length,
+          email: emailAddress,
+          lga
+        });
+
+        // 1. Backend validates cart, fetches catalog prices, checks stock, creates PENDING order, and initializes Paystack
+        const initRes = await fetch('/api/orders/initialize', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(activeToken ? { 'Authorization': `Bearer ${activeToken}` } : {})
+          },
+          body: JSON.stringify({
+            fullname,
+            email: emailAddress,
+            address,
+            lga,
+            couponCode: appliedCoupon?.code || couponCode || null,
+            paymentOption: 'payonline',
+            items: cartPayload,
+            userId: user?.uid || null
+          })
+        });
+
+        const initData = await initRes.json();
+        if (!initRes.ok || !initData.success) {
+          throw new Error(initData.message || 'Failed to initialize order with server.');
         }
-      });
+
+        console.log('[CheckoutFlow] [SERVER_ORDER_INITIALIZED]', {
+          orderId: initData.orderId,
+          reference: initData.reference,
+          serverAuthoritativeTotal: initData.total
+        });
+
+        setProcessingStatusText('Awaiting payment confirmation...');
+
+        // 2. Open Paystack Inline with the server-verified reference and authoritative amount
+        initializePayment({
+          config: {
+            reference: initData.reference,
+            amount: Math.round(Number(initData.total) * 100),
+            email: emailAddress || 'customer@tizzitech.com'
+          },
+          onSuccess: async (paystackRefObj: any) => {
+            const refString = paystackRefObj?.reference || paystackRefObj?.trxref || initData.reference;
+            console.log('[CheckoutFlow] [PAYSTACK_BROWSER_CALLBACK]', { reference: refString });
+            
+            setProcessingStatusText('Verifying payment directly with Paystack & confirming order...');
+            
+            try {
+              // 3. Backend verifies transaction directly with Paystack API and marks order PAID
+              const verifyRes = await fetch('/api/orders/verify-payment', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  ...(activeToken ? { 'Authorization': `Bearer ${activeToken}` } : {})
+                },
+                body: JSON.stringify({
+                  orderId: initData.orderId,
+                  reference: refString
+                })
+              });
+
+              const verifyData = await verifyRes.json();
+              if (!verifyRes.ok || !verifyData.success) {
+                throw new Error(verifyData.message || 'Payment verification failed with server.');
+              }
+
+              console.log('[CheckoutFlow] [PAYMENT_VERIFIED_SUCCESS]', verifyData);
+
+              if (saveAddress && updateProfile) {
+                updateProfile({ phone: phoneNumber, address: streetAddress, city, stateLocation, lga }).catch(console.error);
+              }
+
+              const newOrder: Order = {
+                id: initData.orderId,
+                items: [...cart],
+                total: initData.total,
+                status: verifyData.status || 'Confirmed',
+                orderDate: new Date(),
+                expectedDeliveryDate: verifyData.expectedDeliveryDate ? new Date(verifyData.expectedDeliveryDate) : new Date(Date.now() + 3*24*60*60*1000),
+                address
+              };
+
+              setIsSuccess(true);
+              setIsProcessing(false);
+              setTimeout(() => {
+                onComplete(newOrder);
+                setIsSuccess(false);
+                setStep(1);
+              }, 1500);
+            } catch (vErr: any) {
+              console.error('[CheckoutFlow] [VERIFICATION_ERROR]', vErr);
+              setErrorMessage(vErr.message || 'Payment completed, but verification timed out. Please contact support with tracking reference ' + refString);
+              setIsProcessing(false);
+            }
+          },
+          onClose: () => {
+            console.log('[CheckoutFlow] [PAYSTACK_MODAL_CANCELLED]');
+            setIsProcessing(false);
+            setProcessingStatusText('');
+          }
+        });
+      } catch (err: any) {
+        console.error('[CheckoutFlow] [ORDER_INIT_ERROR]', err);
+        setErrorMessage(err.message || 'Failed to initiate order.');
+        setIsProcessing(false);
+      }
     } else {
-      console.log('[CheckoutFlow] [PAY_ON_DELIVERY_CONFIRM]', { total, cartCount: cart.length });
-      handleConfirmOrder();
+      // PAY ON DELIVERY FLOW
+      try {
+        setProcessingStatusText('Placing confirmed Pay on Delivery order with server...');
+        const response = await fetch('/api/orders', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(activeToken ? { 'Authorization': `Bearer ${activeToken}` } : {})
+          },
+          body: JSON.stringify({
+            fullname,
+            email: emailAddress,
+            address,
+            lga,
+            couponCode: appliedCoupon?.code || couponCode || null,
+            paymentOption: 'pod',
+            items: cartPayload,
+            userId: user?.uid || null
+          })
+        });
+
+        const data = await response.json();
+        if (!response.ok || !data.success) {
+          throw new Error(data.message || 'Failed to place order via server.');
+        }
+
+        if (saveAddress && updateProfile) {
+          updateProfile({ phone: phoneNumber, address: streetAddress, city, stateLocation, lga }).catch(console.error);
+        }
+
+        const newOrder: Order = {
+          id: data.orderId,
+          items: [...cart],
+          total: data.total || total,
+          status: data.status || 'Confirmed',
+          orderDate: new Date(),
+          expectedDeliveryDate: data.expectedDeliveryDate ? new Date(data.expectedDeliveryDate) : new Date(Date.now() + 3*24*60*60*1000),
+          address
+        };
+
+        setIsSuccess(true);
+        setIsProcessing(false);
+        setTimeout(() => {
+          onComplete(newOrder);
+          setIsSuccess(false);
+          setStep(1);
+        }, 1500);
+      } catch (err: any) {
+        console.error('[CheckoutFlow] [PAY_ON_DELIVERY_ERROR]', err);
+        setErrorMessage(err.message || 'Failed to place order.');
+        setIsProcessing(false);
+      }
     }
   };
 
@@ -724,10 +831,11 @@ export function CheckoutView({ cart, hasPastOrders, onComplete, onCancel, delive
                             </div>
                             <button
                               type="submit"
-                              className="w-full max-w-[240px] mt-2 bg-blue-600 hover:bg-blue-500 active:scale-95 text-white font-bold py-2.5 sm:py-3.5 px-3 rounded-xl text-[11px] sm:text-xs uppercase tracking-wider transition-all shadow-lg shadow-blue-600/20 flex items-center justify-center gap-1.5"
+                              disabled={isProcessing}
+                              className={`w-full max-w-[240px] mt-2 bg-blue-600 hover:bg-blue-500 active:scale-95 text-white font-bold py-2.5 sm:py-3.5 px-3 rounded-xl text-[11px] sm:text-xs uppercase tracking-wider transition-all shadow-lg shadow-blue-600/20 flex items-center justify-center gap-1.5 ${isProcessing ? 'opacity-60 cursor-not-allowed' : ''}`}
                             >
                               <CreditCard className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
-                              <span className="truncate">Pay ₦{total.toLocaleString()}</span>
+                              <span className="truncate">{isProcessing ? (processingStatusText || 'Securing...') : `Pay ₦${total.toLocaleString()}`}</span>
                             </button>
                           </div>
                         )}
@@ -745,10 +853,11 @@ export function CheckoutView({ cart, hasPastOrders, onComplete, onCancel, delive
                             </div>
                             <button
                               type="submit"
-                              className="w-full max-w-[240px] mt-2 bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold py-2.5 sm:py-3.5 px-3 rounded-xl text-[11px] sm:text-xs uppercase tracking-wider transition-all shadow-lg shadow-emerald-600/20 flex items-center justify-center gap-1.5"
+                              disabled={isProcessing}
+                              className={`w-full max-w-[240px] mt-2 bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold py-2.5 sm:py-3.5 px-3 rounded-xl text-[11px] sm:text-xs uppercase tracking-wider transition-all shadow-lg shadow-emerald-600/20 flex items-center justify-center gap-1.5 ${isProcessing ? 'opacity-60 cursor-not-allowed' : ''}`}
                             >
                               <CheckCircle2 className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
-                              <span className="truncate">Confirm (₦{total.toLocaleString()})</span>
+                              <span className="truncate">{isProcessing ? 'Processing Order...' : `Confirm (₦${total.toLocaleString()})`}</span>
                             </button>
                           </div>
                         )}

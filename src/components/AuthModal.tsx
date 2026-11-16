@@ -3,6 +3,7 @@ import { X, Mail, Lock, User, MapPin, Tag, Phone, Loader2 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useToast } from '../contexts/ToastContext';
 import { GoogleLogin } from '@react-oauth/google';
+import { isDisposableEmail, DISPOSABLE_EMAIL_ERROR } from '../utils/disposableEmails';
 
 interface AuthModalProps {
   onClose: () => void;
@@ -46,6 +47,10 @@ export function AuthModal({ onClose }: AuthModalProps) {
     
     try {
       if (isReset) {
+        if (isDisposableEmail(email)) {
+          setError(DISPOSABLE_EMAIL_ERROR);
+          return;
+        }
         await resetPassword(email);
         setResetSent(true);
         showToast('Password reset link sent to ' + email, 'info');
@@ -58,6 +63,10 @@ export function AuthModal({ onClose }: AuthModalProps) {
         showToast('Welcome back! Successfully logged in.', 'success');
         onClose();
       } else {
+        if (isDisposableEmail(email)) {
+          setError(DISPOSABLE_EMAIL_ERROR);
+          return;
+        }
         await registerWithEmail(email, password, {
           firstName,
           surname,

@@ -289,37 +289,38 @@ export function Header({
             </div>
           )}
 
-          {user && (
-            <button
-              type="button"
-              onClick={handleProfileClick}
-              className="text-neutral-400 hover:text-white transition-colors p-1.5 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-              title="Profile"
-              aria-label="User Profile"
-            >
-              <User className="h-5 w-5" aria-hidden="true" />
-            </button>
-          )}
-
           {user ? (
-            <button
-              type="button"
-              onClick={handleLogOut}
-              className="text-neutral-400 hover:text-blue-500 transition-colors p-1.5 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
-              title="Log Out"
-              aria-label="Log Out of your account"
-            >
-              <LogOut className="h-5 w-5" aria-hidden="true" />
-            </button>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={handleProfileClick}
+                className="text-neutral-300 hover:text-white transition-colors p-1.5 rounded-lg flex items-center gap-1.5 text-xs font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                title="My Profile & Orders"
+                aria-label="User Profile"
+              >
+                <User className="h-4 w-4 text-blue-400" aria-hidden="true" />
+                <span className="hidden md:inline font-mono text-[11px]">Account</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleLogOut}
+                className="text-neutral-400 hover:text-red-400 transition-colors p-1.5 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                title="Log Out"
+                aria-label="Log Out of your account"
+              >
+                <LogOut className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
           ) : (
             <button
               type="button"
               onClick={handleAuthClick}
-              className="text-neutral-400 hover:text-white transition-colors p-1.5 rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+              className="text-neutral-300 hover:text-white hover:bg-neutral-900 border border-neutral-800 px-3 py-1.5 rounded-lg transition-colors flex items-center gap-1.5 text-xs font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 cursor-pointer"
               title="Sign In / Register"
               aria-label="Sign In or Create Account"
             >
-              <UserPlus className="h-5 w-5" aria-hidden="true" />
+              <UserPlus className="h-4 w-4 text-blue-400" aria-hidden="true" />
+              <span className="hidden sm:inline">Sign In</span>
             </button>
           )}
 

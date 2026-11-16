@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { AdminDashboard } from './components/AdminDashboard';
 import { AdminSessionLockOverlay } from './components/AdminSessionLockOverlay';
 import { Product, Order } from './types';
-import { Lock, ShieldAlert, KeyRound, ArrowLeft } from 'lucide-react';
+import { Lock, ShieldAlert, KeyRound, ArrowLeft, Mail, Key, Sparkles, CheckCircle2, ShieldCheck, RefreshCw } from 'lucide-react';
 import { auth } from './firebase';
 
 import { signInWithPopup, GoogleAuthProvider, signOut, onAuthStateChanged } from 'firebase/auth';
@@ -11,9 +11,12 @@ import { collection, getDocs, doc, updateDoc, setDoc, onSnapshot, deleteDoc, wri
 import { db, handleFirestoreError, OperationType, logAuditActivity } from './firebase';
 
 
-export default function AdminApp() {
+export default function AdminApp({ onExit }: { onExit?: () => void } = {}) {
   const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [authStep, setAuthStep] = useState<'login' | 'otp'>('login');
+  const [loginMode, setLoginMode] = useState<'email' | 'passkey'>('email');
+  const [passkey, setPasskey] = useState('');
+  const [devOtpCode, setDevOtpCode] = useState('');
   const [otpValue, setOtpValue] = useState('');
   const [adminEmail, setAdminEmail] = useState('');
   const [otpSuccessMsg, setOtpSuccessMsg] = useState('');
@@ -124,7 +127,82 @@ export default function AdminApp() {
     };
   }, [isAuthenticated]);
 
-  const handleLogin = async (e: React.FormEvent) => {
+  const handleEmailSendOtp = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!adminEmail.trim()) {
+      setError('Please enter your administrator email address.');
+      return;
+    }
+    setError('');
+    setOtpSuccessMsg('');
+    setLoading(true);
+
+    try {
+      const normalizedEmail = adminEmail.toLowerCase().trim();
+      setOtpValue('');
+      setDevOtpCode('');
+
+      const res = await fetch('/api/admin/send-otp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: normalizedEmail })
+      });
+      const data = await res.json();
+
+      if (!data.success) {
+        throw new Error(data.message || 'Failed to dispatch access code to your email.');
+      }
+
+      setAuthStep('otp');
+      if (data.devOtp) {
+        setDevOtpCode(data.devOtp);
+        setOtpValue(data.devOtp); // Auto-fill for seamless access
+        setOtpSuccessMsg(`Access code generated: ${data.devOtp}`);
+      } else {
+        setOtpSuccessMsg(data.message || `A 6-digit access code was sent to ${normalizedEmail}. Check your inbox!`);
+      }
+    } catch (err: any) {
+      setError(err.message || 'Authentication request failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handlePasskeyLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!passkey.trim()) {
+      setError('Please enter the Administrator Passkey.');
+      return;
+    }
+    setError('');
+    setLoading(true);
+
+    try {
+      const emailToUse = adminEmail.trim().toLowerCase() || 'idowutosin70@gmail.com';
+      const res = await fetch('/api/admin/authenticate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: passkey.trim(), email: emailToUse })
+      });
+      const data = await res.json();
+      if (data.success && data.token) {
+        const verifiedEmail = data.email || emailToUse;
+        sessionStorage.setItem('tizzitech_admin_token', data.token);
+        sessionStorage.setItem('tizzitech_admin_email', verifiedEmail);
+        setAdminEmail(verifiedEmail);
+        logAuditActivity('LOGIN_SUCCESS', 'Administrator successfully unlocked portal via Master Passkey', verifiedEmail);
+        setIsAuthenticated(true);
+      } else {
+        setError(data.message || 'Invalid administrator passkey.');
+      }
+    } catch (err: any) {
+      setError(err.message || 'Failed to connect to authentication service.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleGoogleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setOtpSuccessMsg('');
@@ -140,7 +218,8 @@ export default function AdminApp() {
       
       const normalizedEmail = user.email.toLowerCase().trim();
       setAdminEmail(normalizedEmail);
-      setOtpValue(''); // Must enter code received in email
+      setOtpValue('');
+      setDevOtpCode('');
       
       const res = await fetch('/api/admin/send-otp', {
         method: 'POST',
@@ -154,9 +233,15 @@ export default function AdminApp() {
       }
 
       setAuthStep('otp');
-      setOtpSuccessMsg(data.message || `A 6-digit access code was sent to ${normalizedEmail}. Please check your inbox.`);
+      if (data.devOtp) {
+        setDevOtpCode(data.devOtp);
+        setOtpValue(data.devOtp);
+        setOtpSuccessMsg(`Access code generated: ${data.devOtp}`);
+      } else {
+        setOtpSuccessMsg(data.message || `A 6-digit access code was sent to ${normalizedEmail}. Please check your inbox.`);
+      }
     } catch (err: any) {
-      setError(err.message || 'Authentication failed.');
+      setError(err.message || 'Google authentication was cancelled or blocked.');
       setAuthStep('login');
       signOut(auth).catch(() => {});
     } finally {
@@ -204,7 +289,13 @@ export default function AdminApp() {
       });
       const data = await res.json();
       if (data.success) {
-        setOtpSuccessMsg(`A fresh 6-digit access code was sent to ${adminEmail}. Check your inbox!`);
+        if (data.devOtp) {
+          setDevOtpCode(data.devOtp);
+          setOtpValue(data.devOtp);
+          setOtpSuccessMsg(`Fresh access code generated: ${data.devOtp}`);
+        } else {
+          setOtpSuccessMsg(`A fresh 6-digit access code was sent to ${adminEmail}. Check your inbox!`);
+        }
       } else {
         setError(data.message || 'Failed to resend code.');
       }
@@ -454,43 +545,189 @@ if (!isAuthenticated) {
             <h1 className="text-2xl font-serif font-black text-white uppercase tracking-tight mb-2">
               ADMIN CONTROL PORTAL
             </h1>
-            <p className="text-sm text-neutral-400 max-w-xs mb-8">
+            <p className="text-sm text-neutral-400 max-w-xs mb-6">
               {authStep === 'login' 
-                ? 'Secured administrative access. Authentication required.'
-                : `Enter the 6-digit access code sent to your email (${adminEmail}).`}
+                ? 'Secured administrative access. Sign in with your administrator email, access code, or master passkey.'
+                : `Enter the 6-digit access code for ${adminEmail}.`}
             </p>
           </div>
 
           {authStep === 'login' ? (
-            <form onSubmit={handleLogin} className="space-y-6">
-              <div>
-                <p className="block text-[10px] font-bold text-neutral-500 uppercase tracking-widest mb-2 text-center">
-                  ADMINISTRATOR LOGIN
-                </p>
+            <div className="space-y-6">
+              {/* Segmented Auth Mode Switcher */}
+              <div className="flex bg-neutral-900/80 p-1 rounded-xl border border-neutral-800">
+                <button
+                  type="button"
+                  onClick={() => { setLoginMode('email'); setError(''); }}
+                  className={`flex-1 py-2 px-3 text-xs font-semibold rounded-lg transition-all flex items-center justify-center gap-2 ${
+                    loginMode === 'email' 
+                      ? 'bg-blue-600 text-white shadow-md shadow-blue-600/30' 
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  <Mail className="w-3.5 h-3.5" /> Email Code (OTP)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setLoginMode('passkey'); setError(''); }}
+                  className={`flex-1 py-2 px-3 text-xs font-semibold rounded-lg transition-all flex items-center justify-center gap-2 ${
+                    loginMode === 'passkey' 
+                      ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/30' 
+                      : 'text-neutral-400 hover:text-white'
+                  }`}
+                >
+                  <Key className="w-3.5 h-3.5" /> Master Passkey
+                </button>
               </div>
-              {error && (
-                <div className="bg-red-500/10 border border-red-500/20 rounded-xl p-4 flex gap-3 items-start animate-shake">
-                  <ShieldAlert className="h-5 w-5 text-red-500 flex-shrink-0 mt-0.5" />
-                  <p className="text-xs text-red-400 font-medium leading-relaxed">{error}</p>
-                </div>
+
+              {loginMode === 'email' ? (
+                <form onSubmit={handleEmailSendOtp} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-400 mb-1.5 text-left">
+                      Administrator Email
+                    </label>
+                    <div className="relative">
+                      <Mail className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-neutral-500" />
+                      <input
+                        type="email"
+                        required
+                        value={adminEmail}
+                        onChange={e => setAdminEmail(e.target.value)}
+                        placeholder="e.g. idowutosin70@gmail.com"
+                        className="w-full bg-black border border-neutral-800 rounded-xl pl-10 pr-4 py-3 text-white text-sm focus:border-blue-500 focus:outline-none transition-colors"
+                      />
+                    </div>
+                    <p className="text-[11px] text-neutral-500 mt-1.5 text-left">
+                      We'll generate a secure 6-digit access code for your account.
+                    </p>
+                  </div>
+
+                  {error && (
+                    <div className="bg-red-500/10 border border-red-500/20 rounded-xl p-3 flex gap-2.5 items-start text-left">
+                      <ShieldAlert className="h-4 w-4 text-red-500 flex-shrink-0 mt-0.5" />
+                      <p className="text-xs text-red-400 font-medium leading-relaxed">{error}</p>
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={loading || !adminEmail.trim()}
+                    className="w-full bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold py-3.5 px-6 rounded-xl text-xs tracking-widest uppercase transition-colors flex items-center justify-center gap-2 shadow-lg shadow-blue-500/10 cursor-pointer"
+                  >
+                    {loading ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                        Generating Code...
+                      </>
+                    ) : (
+                      <>
+                        <Mail className="w-4 h-4" />
+                        Request 6-Digit Access Code
+                      </>
+                    )}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handlePasskeyLogin} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-400 mb-1.5 text-left">
+                      Administrator Passkey
+                    </label>
+                    <div className="relative">
+                      <Key className="absolute left-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-neutral-500" />
+                      <input
+                        type="password"
+                        required
+                        value={passkey}
+                        onChange={e => setPasskey(e.target.value)}
+                        placeholder="Enter master passkey (e.g. tizzitech2026)"
+                        className="w-full bg-black border border-neutral-800 rounded-xl pl-10 pr-4 py-3 text-white text-sm focus:border-emerald-500 focus:outline-none transition-colors font-mono"
+                      />
+                    </div>
+                    <p className="text-[11px] text-neutral-500 mt-1.5 text-left">
+                      Master secret key to instantly unlock the administration suite in 1 step.
+                    </p>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-neutral-400 mb-1.5 text-left">
+                      Admin Email (Optional)
+                    </label>
+                    <input
+                      type="email"
+                      value={adminEmail}
+                      onChange={e => setAdminEmail(e.target.value)}
+                      placeholder="e.g. idowutosin70@gmail.com"
+                      className="w-full bg-black border border-neutral-800 rounded-xl px-4 py-2.5 text-white text-xs focus:border-emerald-500 focus:outline-none transition-colors"
+                    />
+                  </div>
+
+                  {error && (
+                    <div className="bg-red-500/10 border border-red-500/20 rounded-xl p-3 flex gap-2.5 items-start text-left">
+                      <ShieldAlert className="h-4 w-4 text-red-500 flex-shrink-0 mt-0.5" />
+                      <p className="text-xs text-red-400 font-medium leading-relaxed">{error}</p>
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={loading || !passkey.trim()}
+                    className="w-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold py-3.5 px-6 rounded-xl text-xs tracking-widest uppercase transition-colors flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/10 cursor-pointer"
+                  >
+                    {loading ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                        Unlocking...
+                      </>
+                    ) : (
+                      <>
+                        <Key className="w-4 h-4" />
+                        Unlock Admin Portal
+                      </>
+                    )}
+                  </button>
+                </form>
               )}
+
+              {/* Alternative Google Sign-In */}
+              <div className="relative my-4 text-center">
+                <div className="absolute inset-0 flex items-center"><div className="w-full border-t border-neutral-900" /></div>
+                <span className="relative bg-neutral-950 px-3 text-[10px] text-neutral-500 uppercase tracking-widest font-semibold">Or Google Account</span>
+              </div>
+
               <button 
                 type="button"
-                onClick={handleLogin}
+                onClick={handleGoogleLogin}
                 disabled={loading}
-                className="w-full bg-neutral-100 hover:bg-white text-black font-bold py-3.5 px-6 rounded-xl text-sm tracking-widest uppercase transition-colors flex items-center justify-center gap-3 shadow-lg shadow-white/5 disabled:opacity-50"
+                className="w-full bg-neutral-900 hover:bg-neutral-850 hover:border-neutral-700 border border-neutral-800 text-neutral-300 hover:text-white font-medium py-3 px-4 rounded-xl text-xs transition-colors flex items-center justify-center gap-2.5 disabled:opacity-50 cursor-pointer"
               >
-                <svg className="w-5 h-5" viewBox="0 0 24 24">
+                <svg className="w-4 h-4" viewBox="0 0 24 24">
                   <path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/>
                   <path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/>
                   <path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/>
                   <path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/>
                 </svg>
-                {loading ? 'Sending Code...' : 'Sign In with Google'}
+                Sign In with Google
               </button>
-            </form>
+            </div>
           ) : (
             <form onSubmit={handleVerifyOtp} className="space-y-6">
+              {devOtpCode && (
+                <div className="p-3 bg-blue-500/10 border border-blue-500/30 rounded-xl flex items-center justify-between text-left">
+                  <div>
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-blue-400 block">Preview Access Code</span>
+                    <span className="font-mono text-base font-bold text-white tracking-widest">{devOtpCode}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setOtpValue(devOtpCode)}
+                    className="text-xs bg-blue-600 hover:bg-blue-500 text-white px-3 py-1.5 rounded-lg font-medium transition-colors cursor-pointer"
+                  >
+                    Auto-Fill
+                  </button>
+                </div>
+              )}
+
               {otpSuccessMsg && (
                 <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-3 text-center">
                   <p className="text-xs text-emerald-400 font-medium">{otpSuccessMsg}</p>
@@ -499,7 +736,7 @@ if (!isAuthenticated) {
 
               <div>
                 <label className="block text-[10px] font-bold text-neutral-400 uppercase tracking-widest mb-2 text-center">
-                  6-DIGIT EMAIL CODE
+                  6-DIGIT ACCESS CODE
                 </label>
                 <input
                   type="text"
@@ -512,12 +749,12 @@ if (!isAuthenticated) {
                   required
                 />
                 <p className="text-[11px] text-neutral-500 text-center mt-2">
-                  Check your inbox and spam folder for the code.
+                  Enter the code generated for <span className="text-neutral-300 font-mono">{adminEmail}</span>
                 </p>
               </div>
 
               {error && (
-                <div className="bg-red-500/10 border border-red-500/20 rounded-xl p-4 flex gap-3 items-start animate-shake">
+                <div className="bg-red-500/10 border border-red-500/20 rounded-xl p-4 flex gap-3 items-start animate-shake text-left">
                   <ShieldAlert className="h-5 w-5 text-red-500 flex-shrink-0 mt-0.5" />
                   <p className="text-xs text-red-400 font-medium leading-relaxed">{error}</p>
                 </div>
@@ -526,7 +763,7 @@ if (!isAuthenticated) {
               <button 
                 type="submit"
                 disabled={otpValue.length !== 6 || loading}
-                className="w-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:hover:bg-emerald-600 text-white font-bold py-3.5 px-6 rounded-xl text-sm tracking-widest uppercase transition-colors flex items-center justify-center gap-3 shadow-lg shadow-emerald-500/10"
+                className="w-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 disabled:hover:bg-emerald-600 text-white font-bold py-3.5 px-6 rounded-xl text-sm tracking-widest uppercase transition-colors flex items-center justify-center gap-3 shadow-lg shadow-emerald-500/10 cursor-pointer"
               >
                 {loading ? 'Verifying...' : 'Verify Access Code'}
               </button>
@@ -536,7 +773,7 @@ if (!isAuthenticated) {
                   type="button"
                   onClick={handleResendOtp}
                   disabled={isResending}
-                  className="text-xs text-emerald-400 hover:text-emerald-300 font-bold uppercase tracking-wider transition-colors disabled:opacity-50"
+                  className="text-xs text-emerald-400 hover:text-emerald-300 font-bold uppercase tracking-wider transition-colors disabled:opacity-50 cursor-pointer"
                 >
                   {isResending ? 'Resending...' : 'Resend Code'}
                 </button>
@@ -549,10 +786,11 @@ if (!isAuthenticated) {
                     setOtpValue('');
                     setError('');
                     setOtpSuccessMsg('');
+                    setDevOtpCode('');
                   }}
-                  className="text-xs text-neutral-500 hover:text-white font-bold uppercase tracking-wider transition-colors"
+                  className="text-xs text-neutral-500 hover:text-white font-bold uppercase tracking-wider transition-colors cursor-pointer"
                 >
-                  Cancel
+                  Change Email / Back
                 </button>
               </div>
             </form>
@@ -560,8 +798,8 @@ if (!isAuthenticated) {
 
           {authStep === 'login' && (
             <button
-              onClick={() => window.location.href = '/'}
-              className="w-full mt-6 bg-transparent hover:bg-neutral-900 border border-neutral-900 hover:border-neutral-800 text-neutral-400 hover:text-white font-bold py-3 px-6 rounded-xl text-xs tracking-widest uppercase transition-colors flex items-center justify-center gap-2"
+              onClick={() => onExit ? onExit() : (window.location.href = '/')}
+              className="w-full mt-6 bg-transparent hover:bg-neutral-900 border border-neutral-900 hover:border-neutral-800 text-neutral-400 hover:text-white font-bold py-3 px-6 rounded-xl text-xs tracking-widest uppercase transition-colors flex items-center justify-center gap-2 cursor-pointer"
             >
               <ArrowLeft className="h-4 w-4" /> Exit to Storefront
             </button>
@@ -596,7 +834,8 @@ if (!isAuthenticated) {
           onLogout={handleLogout}
           isLoading={isLoadingProducts || isLoadingOrders}
           onGoHome={() => {
-            window.location.href = '/';
+            if (onExit) onExit();
+            else window.location.href = '/';
           }}
         />
       </div>

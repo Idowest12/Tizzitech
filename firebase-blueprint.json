@@ -114,6 +114,22 @@
         "timestampMs": { "type": "number" }
       },
       "required": ["id", "action", "status", "ip", "timestamp"]
+    },
+    "AccountLockout": {
+      "title": "AccountLockout",
+      "description": "Per-account brute-force lockout state managed by the authentication server.",
+      "type": "object",
+      "properties": {
+        "scope": { "type": "string", "enum": ["user", "admin"] },
+        "email": { "type": "string" },
+        "failedAttempts": { "type": "number" },
+        "firstAttemptAt": { "type": "number" },
+        "lastAttemptAt": { "type": "number" },
+        "lockedUntil": { "type": "number" },
+        "lockoutCount": { "type": "number" },
+        "lastIp": { "type": "string" }
+      },
+      "required": ["scope", "email", "failedAttempts", "lockedUntil"]
     }
   },
   "firestore": {
@@ -152,6 +168,10 @@
     "settings/{settingId}": {
       "schema": { "$ref": "#/entities/Settings" },
       "description": "Store settings (e.g., globals)."
+    },
+    "account_lockouts/{lockoutId}": {
+      "schema": { "$ref": "#/entities/AccountLockout" },
+      "description": "Server-managed account lockout records for brute-force protection."
     }
   }
 }

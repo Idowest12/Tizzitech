@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Mail, CheckCircle, AlertCircle } from 'lucide-react';
+import { isDisposableEmail, DISPOSABLE_EMAIL_ERROR } from '../utils/disposableEmails';
 
 export function Newsletter() {
   const [email, setEmail] = useState('');
@@ -9,6 +10,12 @@ export function Newsletter() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!email) return;
+
+    if (isDisposableEmail(email)) {
+      setStatus('error');
+      setMessage(DISPOSABLE_EMAIL_ERROR);
+      return;
+    }
 
     setStatus('loading');
     setMessage('');

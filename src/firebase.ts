@@ -4,17 +4,36 @@ import {
   initializeFirestore, 
   persistentLocalCache, 
   persistentMultipleTabManager, 
+  setLogLevel,
   setDoc, 
   doc 
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+
+try {
+  setLogLevel('error');
+} catch {}
+
+if (typeof window !== 'undefined') {
+  const origConsoleError = console.error;
+  console.error = (...args: any[]) => {
+    const msg = typeof args[0] === 'string' ? args[0] : '';
+    if (msg.includes("GrpcConnection RPC 'Listen' stream") || msg.includes('Received RST_STREAM')) {
+      return;
+    }
+    origConsoleError(...args);
+  };
+}
 
 const app = initializeApp(firebaseConfig);
 
 let firestoreInstance;
 try {
   firestoreInstance = initializeFirestore(app, {
-    experimentalForceLongPolling: true,
+    experimentalAutoDetectLongPolling: true,
+    experimentalLongPollingOptions: {
+      timeoutSeconds: 25
+    },
     localCache: persistentLocalCache({
       tabManager: persistentMultipleTabManager()
     })
@@ -22,7 +41,10 @@ try {
 } catch (e) {
   console.warn("Persistent cache not supported, falling back to default memory cache:", e);
   firestoreInstance = initializeFirestore(app, {
-    experimentalForceLongPolling: true
+    experimentalAutoDetectLongPolling: true,
+    experimentalLongPollingOptions: {
+      timeoutSeconds: 25
+    }
   }, (firebaseConfig as any).firestoreDatabaseId);
 }
 

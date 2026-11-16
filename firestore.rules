@@ -5,10 +5,16 @@ service cloud.firestore {
     // Helper to check if the user is an authenticated super administrator
     function isSuperAdmin() {
       return request.auth != null && (
+        // Internal server service accounts authenticated with server credentials
         (request.auth.token.email != null && (
-          request.auth.token.email.lower() == 'idowutosin70@gmail.com' || 
           request.auth.token.email.lower() == 'server-admin@tizzitech.com' ||
           request.auth.token.email.lower() == 'server-backend@tizzitech.com'
+        )) ||
+        // Store owner / user administrators
+        (request.auth.token.email != null && (
+          request.auth.token.email.lower() == 'idowutosin70@gmail.com' ||
+          exists(/databases/$(database)/documents/admins/$(request.auth.token.email.lower())) ||
+          exists(/databases/$(database)/documents/admins/$(request.auth.uid))
         )) ||
         ('role' in request.auth.token && (
           request.auth.token.role == 'admin' || 
@@ -38,6 +44,11 @@ service cloud.firestore {
       allow read, write: if isSuperAdmin();
     }
 
+    // Account lockouts: server-only brute-force lockout tracking
+    match /account_lockouts/{lockoutId} {
+      allow read, write: if isSuperAdmin();
+    }
+
     // Products: public read-only catalog. Writing/updating restricted to super administrators.
     match /products/{productId} {
       allow read: if true;
@@ -56,17 +67,17 @@ service cloud.firestore {
       allow write: if isSuperAdmin();
     }
 
-    // Orders: allow create for checkout flow; read/update restricted to super admin or the authenticated owner.
+    // Orders: locked down so customers cannot directly create, update, or delete in Firestore.
+    // All creation, price calculations, stock updates, and lifecycle operations must flow through the server API.
     match /orders/{orderId} {
-      allow create: if true;
-      allow read, update, delete: if isSuperAdmin() || (request.auth != null && (resource.data.userId == request.auth.uid || resource.data.email == request.auth.token.email));
+      allow read: if isSuperAdmin() || (request.auth != null && (resource.data.userId == request.auth.uid || resource.data.email == request.auth.token.email));
+      allow create, update, delete: if isSuperAdmin();
     }
 
-    // Order items sub-collection / records:
+    // Order items: server-only creation, update, and deletion; customers can read their own items.
     match /order_items/{itemId} {
-      allow create: if true;
       allow read: if isSuperAdmin() || (request.auth != null && (resource.data.userId == request.auth.uid || resource.data.email == request.auth.token.email));
-      allow update, delete: if isSuperAdmin();
+      allow create, update, delete: if isSuperAdmin();
     }
 
     // Users: only the authenticated user owning the record or a super admin can read/write their profile.
@@ -107,6 +118,13 @@ service cloud.firestore {
     }
 
     match /newsletter_subscribers/{subId} {
+      allow read: if isSuperAdmin();
+      allow create: if true;
+      allow update: if isSuperAdmin();
+      allow delete: if isSuperAdmin();
+    }
+
+    match /contact_messages/{msgId} {
       allow read: if isSuperAdmin();
       allow create: if true;
       allow update: if isSuperAdmin();

@@ -9,6 +9,7 @@ import { ProductCardSkeleton } from "./components/Skeleton";
 import { Filters } from "./components/Filters";
 import { CartDrawer } from "./components/CartDrawer";
 import { HeroSlider } from "./components/HeroSlider";
+import { FloatingWhatsApp } from "./components/FloatingWhatsApp";
 
 // Lazy-loaded secondary & modal components to slash initial JavaScript payload
 const CheckoutView = React.lazy(() => import("./components/CheckoutView").then(m => ({ default: m.CheckoutView })));
@@ -28,6 +29,7 @@ const AuthModal = React.lazy(() => import("./components/AuthModal").then(m => ({
 const ResetPasswordView = React.lazy(() => import("./components/ResetPasswordView").then(m => ({ default: m.ResetPasswordView })));
 const VerifyEmailView = React.lazy(() => import("./components/VerifyEmailView").then(m => ({ default: m.VerifyEmailView })));
 const Newsletter = React.lazy(() => import("./components/Newsletter").then(m => ({ default: m.Newsletter })));
+const AdminApp = React.lazy(() => import("./AdminApp"));
 import { useAuth } from "./contexts/AuthContext";
 import { useToast } from "./contexts/ToastContext";
 import { initialProducts, CATEGORIES as FALLBACK_CATEGORIES, BRANDS as FALLBACK_BRANDS, defaultHeroConfig } from "./data";
@@ -184,6 +186,19 @@ export default function App() {
       } catch (e) {}
     }
     return undefined;
+  });
+  const [storeContact, setStoreContact] = useState<{
+    whatsappNumber?: string;
+    phone?: string;
+    email?: string;
+    address?: string;
+    whatsappWelcomeMessage?: string;
+  }>({
+    whatsappNumber: '+2348000000000',
+    phone: '+234 (0) 800 000 0000',
+    email: 'hello@tizzitech.com.ng',
+    address: 'Computer Village, Ikeja, Lagos, Nigeria',
+    whatsappWelcomeMessage: 'Hello Tizzi Tech, I would like to make an inquiry about your gadgets.'
   });
 
   useEffect(() => {
@@ -349,6 +364,9 @@ export default function App() {
             setHeroConfig(s.heroConfig);
             localStorage.setItem('tizzitech_hero_config', JSON.stringify(s.heroConfig));
           }
+          if (s.storeContact) {
+            setStoreContact(s.storeContact);
+          }
           settingsLoaded = true;
         }
       } catch (err) {
@@ -397,11 +415,7 @@ export default function App() {
     }
   }, [user, pendingCheckout]);
 
-  useEffect(() => {
-    if (view === "admin") {
-      window.location.href = "/admin.html";
-    }
-  }, [view]);
+  // Admin portal is rendered in-app with direct view switching
 
   // Persistent Orders for User
   useEffect(() => {
@@ -921,7 +935,11 @@ export default function App() {
             <span className="text-xs uppercase tracking-widest text-neutral-500 font-bold">Loading Experience...</span>
           </div>
         }>
-          {view === "launch" ? (
+          {view === "admin" ? (
+            <div className="relative z-10 w-full min-h-screen bg-black">
+              <AdminApp onExit={() => { setView("store"); window.scrollTo({ top: 0, behavior: "smooth" }); }} />
+            </div>
+          ) : view === "launch" ? (
           <ProductLaunchWaitlist onGoToStore={() => setView("store")} launchSettings={launchSettings} />
         ) : view === "techoftheday" ? (
           <TechOfTheDay 
@@ -943,7 +961,7 @@ export default function App() {
             onShopNow={() => scrollToProductGrid("All")}
           />
         ) : view === "contact" ? (
-          <ContactUs />
+          <ContactUs storeContact={storeContact} />
         ) : view === "faqs" ? (
           <FAQs />
         ) : view === "product-details" && selectedProduct ? (
@@ -1325,7 +1343,6 @@ export default function App() {
               >
                 Refund Policy
               </button>
-
             </div>
           </div>
           <div>
@@ -1333,19 +1350,29 @@ export default function App() {
               Contact
             </h4>
             <div className="flex flex-col gap-4 text-sm text-neutral-500 items-start">
+              {(() => {
+                const rawWhatsApp = storeContact?.whatsappNumber || '+2348000000000';
+                let cleanDigits = rawWhatsApp.replace(/[^0-9]/g, '');
+                if (cleanDigits.startsWith('0') && cleanDigits.length === 11) {
+                  cleanDigits = '234' + cleanDigits.substring(1);
+                }
+                const whatsAppUrl = `https://wa.me/${cleanDigits}?text=${encodeURIComponent(storeContact?.whatsappWelcomeMessage || 'Hello Tizzi Tech, I would like to make an inquiry about your gadgets.')}`;
+                return (
+                  <a
+                    href={whatsAppUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="hover:text-emerald-400 transition-colors flex items-center gap-1.5"
+                  >
+                    <span>WhatsApp Us</span>
+                  </a>
+                );
+              })()}
               <a
-                href="https://wa.me/message/YOUR_WHATSAPP_LINK"
-                target="_blank"
-                rel="noopener noreferrer"
+                href={`mailto:${storeContact?.email || 'hello@tizzitech.com.ng'}`}
                 className="hover:text-white transition-colors"
               >
-                WhatsApp Us
-              </a>
-              <a
-                href="mailto:hello@tizzitech.com.ng"
-                className="hover:text-white transition-colors"
-              >
-                hello@tizzitech.com.ng
+                {storeContact?.email || 'hello@tizzitech.com.ng'}
               </a>
             </div>
           </div>
@@ -1381,6 +1408,14 @@ export default function App() {
             setPendingCheckout(false);
           }} />
         </Suspense>
+      )}
+
+      {/* Floating WhatsApp Chat Button */}
+      {view !== "admin" && (
+        <FloatingWhatsApp
+          whatsappNumber={storeContact?.whatsappNumber}
+          welcomeMessage={storeContact?.whatsappWelcomeMessage}
+        />
       )}
 
       {/* Floating Back to Top Button (Universal Desktop & Mobile) */}

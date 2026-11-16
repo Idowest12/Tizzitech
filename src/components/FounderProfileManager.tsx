@@ -129,8 +129,12 @@ export function FounderProfileManager({ onSuccess }: FounderProfileManagerProps)
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 20000);
 
+      const adminToken = sessionStorage.getItem('tizzitech_admin_token') || localStorage.getItem('tizzitech_admin_token') || '';
       const res = await fetch('/api/admin/founder-photo', {
         method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${adminToken}`
+        },
         body: formData,
         signal: controller.signal
       });
@@ -231,9 +235,13 @@ export function FounderProfileManager({ onSuccess }: FounderProfileManagerProps)
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 10000);
 
+      const adminToken = sessionStorage.getItem('tizzitech_admin_token') || localStorage.getItem('tizzitech_admin_token') || '';
       const configRes = await fetch('/api/admin/founder-config', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${adminToken}`
+        },
         body: JSON.stringify({
           founderName: name,
           founderTitle: title,

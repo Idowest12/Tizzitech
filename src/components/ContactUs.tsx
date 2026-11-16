@@ -1,10 +1,47 @@
-import React, { useState } from 'react';
-import { Mail, Phone, MapPin, CheckCircle, AlertCircle, Loader2 } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { Mail, Phone, MapPin, CheckCircle, AlertCircle, Loader2, MessageSquare } from 'lucide-react';
+import { isDisposableEmail, DISPOSABLE_EMAIL_ERROR } from '../utils/disposableEmails';
 
-export function ContactUs() {
+export interface StoreContactInfo {
+  whatsappNumber?: string;
+  phone?: string;
+  email?: string;
+  address?: string;
+  whatsappWelcomeMessage?: string;
+}
+
+interface ContactUsProps {
+  storeContact?: StoreContactInfo;
+}
+
+export function ContactUs({ storeContact }: ContactUsProps) {
+  const [contactInfo, setContactInfo] = useState<StoreContactInfo>(storeContact || {
+    whatsappNumber: '+2348000000000',
+    phone: '+234 (0) 800 000 0000',
+    email: 'hello@tizzitech.com.ng',
+    address: 'Computer Village, Ikeja, Lagos, Nigeria',
+    whatsappWelcomeMessage: 'Hello Tizzi Tech, I would like to make an inquiry about your gadgets.'
+  });
+
+  useEffect(() => {
+    if (storeContact) {
+      setContactInfo(storeContact);
+    } else {
+      fetch('/api/settings')
+        .then(res => res.json())
+        .then(data => {
+          if (data.storeContact) {
+            setContactInfo(data.storeContact);
+          }
+        })
+        .catch(err => console.warn('Could not fetch store contact:', err));
+    }
+  }, [storeContact]);
+
   const [formData, setFormData] = useState({
     name: '',
     email: '',
+    phone: '',
     subject: '',
     message: '',
     _hp_website: '' // Hidden honeypot trap
@@ -13,11 +50,25 @@ export function ContactUs() {
   const [successMsg, setSuccessMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
+  // Format clean digits for WhatsApp URL
+  const rawWhatsApp = contactInfo.whatsappNumber || '+2348000000000';
+  let cleanDigits = rawWhatsApp.replace(/[^0-9]/g, '');
+  if (cleanDigits.startsWith('0') && cleanDigits.length === 11) {
+    cleanDigits = '234' + cleanDigits.substring(1);
+  }
+  const whatsAppUrl = `https://wa.me/${cleanDigits}?text=${encodeURIComponent(contactInfo.whatsappWelcomeMessage || 'Hello Tizzi Tech, I would like to make an inquiry.')}`;
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLoading(true);
     setErrorMsg('');
     setSuccessMsg('');
+
+    if (isDisposableEmail(formData.email)) {
+      setErrorMsg(DISPOSABLE_EMAIL_ERROR);
+      return;
+    }
+
+    setLoading(true);
 
     try {
       const res = await fetch('/api/contact', {
@@ -28,7 +79,7 @@ export function ContactUs() {
       const data = await res.json();
       if (res.ok && data.success) {
         setSuccessMsg(data.message || 'Thank you! Your message has been received.');
-        setFormData({ name: '', email: '', subject: '', message: '', _hp_website: '' });
+        setFormData({ name: '', email: '', phone: '', subject: '', message: '', _hp_website: '' });
       } else {
         setErrorMsg(data.message || data.error || 'Failed to send message. Please try again.');
       }
@@ -62,13 +113,32 @@ export function ContactUs() {
               <h2 className="text-2xl font-serif font-black uppercase mb-8">Contact Information</h2>
               <div className="space-y-8">
                 <div className="flex items-start gap-4">
+                  <div className="w-12 h-12 rounded-full border border-neutral-800 bg-neutral-950 flex items-center justify-center text-emerald-400 shrink-0">
+                    <MessageSquare className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="text-sm font-bold tracking-widest text-white uppercase mb-2">WhatsApp Direct</h3>
+                    <p className="text-neutral-400 font-mono">{contactInfo.whatsappNumber || '+234 (0) 800 000 0000'}</p>
+                    <a 
+                      href={whatsAppUrl} 
+                      target="_blank" 
+                      rel="noopener noreferrer" 
+                      className="text-emerald-400 hover:text-emerald-300 mt-2 inline-flex items-center gap-1.5 text-xs tracking-widest uppercase font-bold"
+                    >
+                      Chat on WhatsApp &rarr;
+                    </a>
+                  </div>
+                </div>
+
+                <div className="flex items-start gap-4">
                   <div className="w-12 h-12 rounded-full border border-neutral-800 bg-neutral-950 flex items-center justify-center text-blue-500 shrink-0">
                     <Phone className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="text-sm font-bold tracking-widest text-white uppercase mb-2">Phone / WhatsApp</h3>
-                    <p className="text-neutral-400 font-mono">+234 (0) 800 000 0000</p>
-                    <a href="https://wa.me/" className="text-blue-500 mt-2 block text-xs hover:text-blue-400 tracking-widest uppercase font-bold">Chat on WhatsApp &rarr;</a>
+                    <h3 className="text-sm font-bold tracking-widest text-white uppercase mb-2">Customer Phone</h3>
+                    <a href={`tel:${contactInfo.phone || ''}`} className="text-neutral-400 font-mono hover:text-white transition-colors">
+                      {contactInfo.phone || '+234 (0) 800 000 0000'}
+                    </a>
                   </div>
                 </div>
 
@@ -78,7 +148,9 @@ export function ContactUs() {
                   </div>
                   <div>
                     <h3 className="text-sm font-bold tracking-widest text-white uppercase mb-2">Email</h3>
-                    <a href="mailto:hello@tizzitech.com.ng" className="text-neutral-400 font-mono hover:text-white transition-colors">hello@tizzitech.com.ng</a>
+                    <a href={`mailto:${contactInfo.email || 'hello@tizzitech.com.ng'}`} className="text-neutral-400 font-mono hover:text-white transition-colors">
+                      {contactInfo.email || 'hello@tizzitech.com.ng'}
+                    </a>
                   </div>
                 </div>
 
@@ -89,8 +161,7 @@ export function ContactUs() {
                   <div>
                     <h3 className="text-sm font-bold tracking-widest text-white uppercase mb-2">Office Location</h3>
                     <p className="text-neutral-400 leading-relaxed font-light text-sm">
-                      Computer Village, <br />
-                      Ikeja, Lagos, Nigeria
+                      {contactInfo.address || 'Computer Village, Ikeja, Lagos, Nigeria'}
                     </p>
                   </div>
                 </div>
@@ -142,6 +213,7 @@ export function ContactUs() {
                   required 
                 />
               </div>
+
               <div>
                 <label className="block text-xs font-bold tracking-widest text-neutral-500 uppercase mb-2">Email</label>
                 <input 
@@ -155,6 +227,20 @@ export function ContactUs() {
                   required 
                 />
               </div>
+
+              <div>
+                <label className="block text-xs font-bold tracking-widest text-neutral-500 uppercase mb-2">Phone / WhatsApp Number (Optional)</label>
+                <input 
+                  id="contact-input-phone"
+                  type="tel" 
+                  value={formData.phone}
+                  onChange={(e) => setFormData({ ...formData, phone: e.target.value })}
+                  maxLength={40}
+                  className="w-full bg-black border border-neutral-800 px-4 py-3 text-white focus:outline-none focus:border-blue-500 transition-colors rounded-none"
+                  placeholder="e.g. +234 801 234 5678"
+                />
+              </div>
+
               <div>
                 <label className="block text-xs font-bold tracking-widest text-neutral-500 uppercase mb-2">Subject (Optional)</label>
                 <input 
@@ -167,6 +253,7 @@ export function ContactUs() {
                   placeholder="e.g. Order inquiry, custom specs, delivery"
                 />
               </div>
+
               <div>
                 <label className="block text-xs font-bold tracking-widest text-neutral-500 uppercase mb-2">Message</label>
                 <textarea 
@@ -180,6 +267,7 @@ export function ContactUs() {
                   required 
                 ></textarea>
               </div>
+
               <button 
                 id="contact-submit-btn"
                 type="submit" 

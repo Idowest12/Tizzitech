@@ -1,5 +1,5 @@
-import React, { useState, useMemo, useRef } from 'react';
-import { Bell, Package, Plus, Search, ShieldAlert, KeyRound , Edit2, Trash2, LayoutDashboard, ShoppingCart, Tags, Mail, TrendingUp, Users, CheckCircle, AlertCircle, XCircle, BarChart3, FileText, Map as MapIcon, Star, Sliders, MapPin, DollarSign, Eye, Sparkles, CheckSquare, Square, Layers, RefreshCw, ArrowUpDown, Filter, Check, ListChecks, ArrowLeft, ArrowRight, Upload, Camera, Image as ImageIcon, User, Rocket } from 'lucide-react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
+import { Bell, Package, Plus, Search, ShieldAlert, KeyRound , Edit2, Trash2, LayoutDashboard, ShoppingCart, Tags, Mail, TrendingUp, Users, CheckCircle, CheckCircle2, AlertCircle, AlertTriangle, XCircle, BarChart3, FileText, Map as MapIcon, Star, Sliders, MapPin, DollarSign, Eye, Sparkles, CheckSquare, Square, Layers, RefreshCw, ArrowUpDown, Filter, Check, ListChecks, ArrowLeft, ArrowRight, Upload, Camera, Image as ImageIcon, User, Rocket, Activity, Database, Wrench, ShieldCheck, MessageSquare } from 'lucide-react';
 import { Product, Order, HeroConfig, TechOfTheDayConfig } from '../types';
 import { defaultHeroConfig } from '../data';
 import { ResponsiveContainer, ComposedChart, Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, Area, AreaChart } from 'recharts';
@@ -11,6 +11,8 @@ import { HeroBannersManager } from './HeroBannersManager';
 import { FounderProfileManager } from './FounderProfileManager';
 import { AdminLaunchControl } from './AdminLaunchControl';
 import { AdminTechOfTheDay, DEFAULT_TECH_CONFIG } from './AdminTechOfTheDay';
+import { AdminContactMessages } from './AdminContactMessages';
+import { AdminStoreSettings } from './AdminStoreSettings';
 import { DashboardStatsSkeleton, TableRowsSkeleton, ChartSkeleton } from './Skeleton';
 import { DateRangePicker, DateRangePreset, isDateInRange } from './DateRangePicker';
 
@@ -35,7 +37,7 @@ interface AdminDashboardProps {
   onDeleteCoupon?: (code: string) => Promise<void>;
 }
 
-type TabType = 'dashboard' | 'analytics' | 'sales-report' | 'orders' | 'products' | 'attributes' | 'customers' | 'invoices' | 'discounts' | 'delivery' | 'featured' | 'hero-banners' | 'newsletter' | 'admins' | 'audit-logs' | 'founder' | 'launch';
+type TabType = 'dashboard' | 'analytics' | 'sales-report' | 'orders' | 'products' | 'attributes' | 'customers' | 'invoices' | 'discounts' | 'delivery' | 'featured' | 'hero-banners' | 'newsletter' | 'admins' | 'audit-logs' | 'founder' | 'launch' | 'diagnostics' | 'messages' | 'store-settings';
 
 export function AdminDashboard({ 
   products, 
@@ -60,6 +62,24 @@ export function AdminDashboard({
   const [activeTab, setActiveTab] = useState<TabType>('dashboard');
   const [previousOrderCount, setPreviousOrderCount] = useState<number | null>(null);
   const [newOrderNotification, setNewOrderNotification] = useState<string | null>(null);
+  const [unreadInquiriesCount, setUnreadInquiriesCount] = useState<number>(0);
+
+  // Poll / fetch unread inquiries count
+  useEffect(() => {
+    const token = sessionStorage.getItem('tizzitech_admin_token') || '';
+    if (token) {
+      fetch('/api/admin/contact-messages', {
+        headers: { 'Authorization': `Bearer ${token}` }
+      })
+        .then(res => res.json())
+        .then(data => {
+          if (data.success && typeof data.unreadCount === 'number') {
+            setUnreadInquiriesCount(data.unreadCount);
+          }
+        })
+        .catch(() => {});
+    }
+  }, []);
 
   React.useEffect(() => {
     if (previousOrderCount !== null && orders.length > previousOrderCount) {
@@ -133,6 +153,167 @@ export function AdminDashboard({
   const [orderStartDate, setOrderStartDate] = useState<string>('');
   const [orderEndDate, setOrderEndDate] = useState<string>('');
   const [invoiceSearch, setInvoiceSearch] = useState<string>('');
+
+  // Catalog Integrity Diagnostics state
+  const [diagnosticSearch, setDiagnosticSearch] = useState<string>('');
+  const [diagnosticFilter, setDiagnosticFilter] = useState<'all' | 'orphaned' | 'healthy'>('all');
+  const [isScanningDiagnostics, setIsScanningDiagnostics] = useState<boolean>(false);
+  const [lastScanTimestamp, setLastScanTimestamp] = useState<string>(() => new Date().toLocaleTimeString());
+  const [restoringProductId, setRestoringProductId] = useState<string | null>(null);
+  const [restoreSuccessMsg, setRestoreSuccessMsg] = useState<string | null>(null);
+
+  // Diagnostic calculation: scan all items in orders against active products collection
+  const diagnosticReport = useMemo(() => {
+    const productMap = new Map<string, Product>();
+    products.forEach(p => productMap.set(p.id, p));
+
+    const orphanedMap = new Map<string, {
+      id: string;
+      name: string;
+      price: number;
+      orders: { id: string; orderDate: string; total: number; quantity: number; customerName?: string }[];
+      totalQuantityOrdered: number;
+      totalRevenue: number;
+    }>();
+
+    let totalOrderItemsScanned = 0;
+    const ordersWithOrphanedItems = new Set<string>();
+
+    orders.forEach(order => {
+      const items = order.items || [];
+      items.forEach((item: any) => {
+        if (!item || !item.id) return;
+        totalOrderItemsScanned++;
+        if (!productMap.has(item.id)) {
+          ordersWithOrphanedItems.add(order.id);
+          const existing = orphanedMap.get(item.id);
+          const itemPrice = Number(item.price) || 0;
+          const itemQty = Number(item.quantity) || 1;
+          const itemName = item.name && item.name !== 'Product' && item.name !== 'Unknown'
+            ? item.name
+            : (existing?.name || `Item ${item.id}`);
+
+          if (existing) {
+            existing.orders.push({
+              id: order.id,
+              orderDate: order.orderDate ? String(order.orderDate) : '',
+              total: order.total || 0,
+              quantity: itemQty,
+              customerName: order.fullname || order.email || 'Customer'
+            });
+            existing.totalQuantityOrdered += itemQty;
+            existing.totalRevenue += itemPrice * itemQty;
+            if (existing.name.startsWith('Item ') && itemName !== existing.name) {
+              existing.name = itemName;
+            }
+          } else {
+            orphanedMap.set(item.id, {
+              id: item.id,
+              name: itemName,
+              price: itemPrice,
+              orders: [{
+                id: order.id,
+                orderDate: order.orderDate ? String(order.orderDate) : '',
+                total: order.total || 0,
+                quantity: itemQty,
+                customerName: order.fullname || order.email || 'Customer'
+              }],
+              totalQuantityOrdered: itemQty,
+              totalRevenue: itemPrice * itemQty
+            });
+          }
+        }
+      });
+    });
+
+    const orphanedList = Array.from(orphanedMap.values());
+    const isHealthy = orphanedList.length === 0;
+
+    return {
+      productCount: products.length,
+      ordersScanned: orders.length,
+      totalOrderItemsScanned,
+      orphanedList,
+      orphanedCount: orphanedList.length,
+      affectedOrdersCount: ordersWithOrphanedItems.size,
+      affectedOrderIds: Array.from(ordersWithOrphanedItems),
+      isHealthy
+    };
+  }, [products, orders]);
+
+  const handleRestoreOrphanedProduct = async (orphaned: { id: string; name: string; price: number }) => {
+    setRestoringProductId(orphaned.id);
+    try {
+      const newProductDoc = {
+        id: orphaned.id,
+        name: orphaned.name,
+        price: orphaned.price > 0 ? orphaned.price : 5000,
+        stock: 50,
+        category: 'Accessories',
+        brand: 'TizziTech',
+        condition: 'New',
+        description: `Catalog item recovered from verified orders history.`,
+        imageUrl: 'https://images.unsplash.com/photo-1526738549149-8e07eca6c147?auto=format&fit=crop&w=800&q=80',
+        createdAt: new Date().toISOString()
+      };
+
+      await setDoc(doc(db, 'products', orphaned.id), newProductDoc);
+      logAuditActivity('PRODUCT_CREATE', `Restored orphaned product ${orphaned.name} (${orphaned.id}) to catalog via Diagnostic Panel`, auth.currentUser?.email || 'admin');
+      
+      if (onAddProduct) {
+        onAddProduct(newProductDoc as any);
+      }
+      
+      setRestoreSuccessMsg(`Successfully restored "${orphaned.name}" to the active catalog!`);
+      setTimeout(() => setRestoreSuccessMsg(null), 5000);
+    } catch (err: any) {
+      console.error('Failed to restore product:', err);
+      alert('Failed to restore product: ' + err.message);
+    } finally {
+      setRestoringProductId(null);
+    }
+  };
+
+  const handleRestoreAllOrphaned = async () => {
+    if (!confirm(`Restore all ${diagnosticReport.orphanedCount} orphaned products into the active catalog?`)) return;
+    setRestoringProductId('ALL');
+    try {
+      for (const item of diagnosticReport.orphanedList) {
+        const newProductDoc = {
+          id: item.id,
+          name: item.name,
+          price: item.price > 0 ? item.price : 5000,
+          stock: 50,
+          category: 'Accessories',
+          brand: 'TizziTech',
+          condition: 'New',
+          description: `Catalog item recovered from verified orders history.`,
+          imageUrl: 'https://images.unsplash.com/photo-1526738549149-8e07eca6c147?auto=format&fit=crop&w=800&q=80',
+          createdAt: new Date().toISOString()
+        };
+        await setDoc(doc(db, 'products', item.id), newProductDoc);
+        if (onAddProduct) {
+          onAddProduct(newProductDoc as any);
+        }
+      }
+      logAuditActivity('PRODUCT_CREATE', `Batch restored ${diagnosticReport.orphanedCount} orphaned products to catalog via Diagnostic Panel`, auth.currentUser?.email || 'admin');
+      setRestoreSuccessMsg(`All ${diagnosticReport.orphanedCount} orphaned products have been restored to the active catalog!`);
+      setTimeout(() => setRestoreSuccessMsg(null), 5000);
+    } catch (err: any) {
+      console.error('Failed to batch restore products:', err);
+      alert('Failed to batch restore: ' + err.message);
+    } finally {
+      setRestoringProductId(null);
+    }
+  };
+
+  const handleRunDiagnosticScan = () => {
+    setIsScanningDiagnostics(true);
+    setTimeout(() => {
+      setIsScanningDiagnostics(false);
+      setLastScanTimestamp(new Date().toLocaleTimeString());
+    }, 600);
+  };
 
   // Audit Logs Filter state
   const [auditDateRange, setAuditDateRange] = useState<DateRangePreset>('all');
@@ -1092,6 +1273,27 @@ export function AdminDashboard({
           <NavItem tab="discounts" icon={Tags} label="Coupons" />
           <NavItem tab="newsletter" icon={Sparkles} label="VIP Waitlist & Broadcasts" />
           <NavItem tab="admins" icon={ShieldAlert} label="Administrators" />
+
+          <p className="px-2 text-[10px] font-bold text-neutral-500 uppercase tracking-widest mb-2 mt-6">Contact & Inquiries</p>
+          <NavItem 
+            tab="messages" 
+            icon={Mail} 
+            label="Inquiries & Inbox" 
+            badge={unreadInquiriesCount > 0 ? `${unreadInquiriesCount} New` : undefined} 
+          />
+          <NavItem 
+            tab="store-settings" 
+            icon={MessageSquare} 
+            label="WhatsApp & Contact" 
+          />
+
+          <p className="px-2 text-[10px] font-bold text-neutral-500 uppercase tracking-widest mb-2 mt-6">System Diagnostics</p>
+          <NavItem 
+            tab="diagnostics" 
+            icon={Activity} 
+            label="Catalog Integrity" 
+            badge={diagnosticReport.orphanedCount > 0 ? `${diagnosticReport.orphanedCount} Orphaned` : undefined} 
+          />
           <NavItem tab="audit-logs" icon={ShieldAlert} label="Audit Logs" />
         </div>
 
@@ -3602,6 +3804,43 @@ export function AdminDashboard({
                   </div>
                 </div>
 
+                {/* Catalog Integrity Diagnostic Warning Banner */}
+                {diagnosticReport.orphanedCount > 0 && (
+                  <div className="bg-amber-950/40 border border-amber-800/60 p-4 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4 animate-in fade-in">
+                    <div className="flex items-start sm:items-center gap-3">
+                      <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+                      <div>
+                        <h4 className="text-sm font-bold text-amber-300 flex items-center gap-2">
+                          <span>Catalog Integrity Alert: {diagnosticReport.orphanedCount} Orphaned Products Detected</span>
+                          <span className="text-[10px] bg-amber-500/20 text-amber-400 border border-amber-500/30 px-2 py-0.5 rounded font-mono font-bold">
+                            {diagnosticReport.affectedOrdersCount} Invoices Impacted
+                          </span>
+                        </h4>
+                        <p className="text-xs text-amber-200/80 mt-1">
+                          Some items recorded in order history are missing from the live products collection. Use the diagnostic tools to auto-restore them into the catalog.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        onClick={() => setActiveTab('diagnostics')}
+                        className="px-3.5 py-1.5 bg-amber-500 hover:bg-amber-400 text-black font-bold text-xs uppercase tracking-wider rounded-lg transition-colors flex items-center gap-1.5"
+                      >
+                        <Activity className="w-3.5 h-3.5" />
+                        <span>Inspect In Diagnostics</span>
+                      </button>
+                      <button
+                        onClick={handleRestoreAllOrphaned}
+                        disabled={restoringProductId === 'ALL'}
+                        className="px-3.5 py-1.5 bg-neutral-900 hover:bg-neutral-800 text-white border border-neutral-700 font-bold text-xs uppercase tracking-wider rounded-lg transition-colors flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        <Wrench className="w-3.5 h-3.5 text-blue-400" />
+                        <span>{restoringProductId === 'ALL' ? 'Restoring...' : 'Auto-Fix All'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {/* Filter and Search Bar */}
                 <div className="bg-neutral-950 border border-neutral-900 rounded-xl p-4 flex flex-col sm:flex-row items-center justify-between gap-4">
                   <div className="relative w-full sm:w-96">
@@ -3659,23 +3898,43 @@ export function AdminDashboard({
                                 {orderItems.length === 0 ? (
                                   <span className="text-xs text-neutral-600 italic">No line items</span>
                                 ) : (
-                                  <div className="space-y-1 max-w-md">
-                                    {orderItems.map((item: any, iIdx: number) => (
-                                      <div key={iIdx} className="flex items-center gap-2 text-xs">
-                                        <span className="w-1.5 h-1.5 rounded-full bg-blue-500 shrink-0" />
-                                        <span className="font-medium text-neutral-200 truncate">
-                                          {item.name || item.id}
-                                        </span>
-                                        <span className="text-neutral-500 font-mono">
-                                          ×{item.quantity || 1}
-                                        </span>
-                                        {item.price ? (
-                                          <span className="text-neutral-400 font-mono text-[11px]">
-                                            (₦{(item.price * (item.quantity || 1)).toLocaleString()})
+                                  <div className="space-y-1.5 max-w-md">
+                                    {orderItems.map((item: any, iIdx: number) => {
+                                      const isOrphaned = !products.some(p => p.id === item.id);
+                                      return (
+                                        <div key={iIdx} className="flex items-center gap-2 text-xs flex-wrap">
+                                          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${isOrphaned ? 'bg-amber-400 animate-pulse' : 'bg-blue-500'}`} />
+                                          <span className="font-medium text-neutral-200 truncate">
+                                            {item.name || item.id}
                                           </span>
-                                        ) : null}
-                                      </div>
-                                    ))}
+                                          <span className="text-neutral-500 font-mono">
+                                            ×{item.quantity || 1}
+                                          </span>
+                                          {item.price ? (
+                                            <span className="text-neutral-400 font-mono text-[11px]">
+                                              (₦{(item.price * (item.quantity || 1)).toLocaleString()})
+                                            </span>
+                                          ) : null}
+                                          {isOrphaned && (
+                                            <span className="inline-flex items-center gap-1">
+                                              <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-400 text-[9px] font-mono border border-amber-500/30 font-bold">
+                                                Orphaned
+                                              </span>
+                                              <button
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  handleRestoreOrphanedProduct({ id: item.id, name: item.name || item.id, price: item.price || 0 });
+                                                }}
+                                                disabled={restoringProductId === item.id}
+                                                className="text-[10px] text-blue-400 hover:text-blue-300 underline font-semibold cursor-pointer disabled:opacity-50"
+                                              >
+                                                {restoringProductId === item.id ? 'Fixing...' : 'Restore'}
+                                              </button>
+                                            </span>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
                                   </div>
                                 )}
                               </td>
@@ -4027,6 +4286,341 @@ export function AdminDashboard({
           {/* PRE-LAUNCH & DROPS LAUNCH MANAGER TAB */}
           {activeTab === 'launch' && (
             <AdminLaunchControl onSuccessToast={showEmailToast} />
+          )}
+
+          {/* CATALOG INTEGRITY & ORPHANED PRODUCTS DIAGNOSTIC PANEL */}
+          {activeTab === 'diagnostics' && (() => {
+            const cleanSearch = diagnosticSearch.toLowerCase().trim();
+            const filteredOrphaned = diagnosticReport.orphanedList.filter(item => {
+              if (!cleanSearch) return true;
+              return (
+                item.id.toLowerCase().includes(cleanSearch) ||
+                item.name.toLowerCase().includes(cleanSearch) ||
+                item.orders.some(o => o.id.toLowerCase().includes(cleanSearch))
+              );
+            });
+
+            return (
+              <div className="animate-in fade-in space-y-6">
+                {/* Header */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div>
+                    <h1 className="text-2xl font-bold text-white flex items-center gap-3">
+                      <Activity className="w-6 h-6 text-blue-500" />
+                      <span>Catalog Integrity & Orphaned Product Diagnostics</span>
+                      {diagnosticReport.isHealthy ? (
+                        <span className="text-xs bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2.5 py-0.5 rounded-full font-mono font-bold flex items-center gap-1">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                          <span>100% Healthy</span>
+                        </span>
+                      ) : (
+                        <span className="text-xs bg-amber-500/10 text-amber-400 border border-amber-500/20 px-2.5 py-0.5 rounded-full font-mono font-bold flex items-center gap-1 animate-pulse">
+                          <AlertTriangle className="w-3.5 h-3.5" />
+                          <span>{diagnosticReport.orphanedCount} Orphaned Items</span>
+                        </span>
+                      )}
+                    </h1>
+                    <p className="text-neutral-400 text-sm mt-1">
+                      Cross-references all order items against the live Firestore products collection to verify invoice validity and prevent checkout failures.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <button
+                      onClick={handleRunDiagnosticScan}
+                      disabled={isScanningDiagnostics}
+                      className="px-4 py-2 bg-neutral-900 hover:bg-neutral-800 text-white border border-neutral-800 rounded-lg text-xs font-bold uppercase tracking-wider transition-colors flex items-center gap-2"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 text-blue-400 ${isScanningDiagnostics ? 'animate-spin' : ''}`} />
+                      <span>{isScanningDiagnostics ? 'Scanning...' : 'Re-Scan Catalog'}</span>
+                    </button>
+                    {diagnosticReport.orphanedCount > 0 && (
+                      <button
+                        onClick={handleRestoreAllOrphaned}
+                        disabled={restoringProductId === 'ALL'}
+                        className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white rounded-lg text-xs font-bold uppercase tracking-wider transition-colors shadow-lg shadow-blue-600/30 flex items-center gap-2 disabled:opacity-50"
+                      >
+                        <Wrench className="w-3.5 h-3.5" />
+                        <span>{restoringProductId === 'ALL' ? 'Restoring Products...' : `Auto-Restore All (${diagnosticReport.orphanedCount})`}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Success Notification Banner */}
+                {restoreSuccessMsg && (
+                  <div className="bg-emerald-950/40 border border-emerald-800/60 p-4 rounded-xl flex items-center gap-3 animate-in fade-in">
+                    <CheckCircle className="w-5 h-5 text-emerald-400 shrink-0" />
+                    <p className="text-sm text-emerald-200 font-medium">{restoreSuccessMsg}</p>
+                  </div>
+                )}
+
+                {/* 4 Metric Cards */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div className="bg-neutral-950 border border-neutral-900 p-5 rounded-2xl relative overflow-hidden">
+                    <div className="flex items-center justify-between text-neutral-400 mb-2">
+                      <span className="text-xs uppercase font-bold tracking-wider">Integrity Status</span>
+                      {diagnosticReport.isHealthy ? (
+                        <ShieldCheck className="w-5 h-5 text-emerald-400" />
+                      ) : (
+                        <AlertTriangle className="w-5 h-5 text-amber-400" />
+                      )}
+                    </div>
+                    <div className={`text-2xl font-bold font-mono ${diagnosticReport.isHealthy ? 'text-emerald-400' : 'text-amber-400'}`}>
+                      {diagnosticReport.isHealthy ? 'HEALTHY' : 'ISSUES FOUND'}
+                    </div>
+                    <p className="text-xs text-neutral-500 mt-1">
+                      {diagnosticReport.isHealthy 
+                        ? '100% of order items exist in catalog' 
+                        : `${diagnosticReport.orphanedCount} product(s) missing from catalog`}
+                    </p>
+                  </div>
+
+                  <div className="bg-neutral-950 border border-neutral-900 p-5 rounded-2xl relative overflow-hidden">
+                    <div className="flex items-center justify-between text-neutral-400 mb-2">
+                      <span className="text-xs uppercase font-bold tracking-wider">Orphaned Products</span>
+                      <Package className="w-5 h-5 text-amber-400" />
+                    </div>
+                    <div className="text-2xl font-bold font-mono text-white">
+                      {diagnosticReport.orphanedCount}
+                    </div>
+                    <p className="text-xs text-neutral-500 mt-1">
+                      {diagnosticReport.affectedOrdersCount} order(s) affected
+                    </p>
+                  </div>
+
+                  <div className="bg-neutral-950 border border-neutral-900 p-5 rounded-2xl relative overflow-hidden">
+                    <div className="flex items-center justify-between text-neutral-400 mb-2">
+                      <span className="text-xs uppercase font-bold tracking-wider">Orders Audited</span>
+                      <FileText className="w-5 h-5 text-blue-400" />
+                    </div>
+                    <div className="text-2xl font-bold font-mono text-white">
+                      {diagnosticReport.ordersScanned}
+                    </div>
+                    <p className="text-xs text-neutral-500 mt-1">
+                      {diagnosticReport.totalOrderItemsScanned} total order lines evaluated
+                    </p>
+                  </div>
+
+                  <div className="bg-neutral-950 border border-neutral-900 p-5 rounded-2xl relative overflow-hidden">
+                    <div className="flex items-center justify-between text-neutral-400 mb-2">
+                      <span className="text-xs uppercase font-bold tracking-wider">Live Catalog Items</span>
+                      <Database className="w-5 h-5 text-purple-400" />
+                    </div>
+                    <div className="text-2xl font-bold font-mono text-white">
+                      {diagnosticReport.productCount}
+                    </div>
+                    <p className="text-xs text-neutral-500 mt-1">
+                      Last scan: {lastScanTimestamp}
+                    </p>
+                  </div>
+                </div>
+
+                {/* Orphaned Products Section */}
+                <div className="bg-neutral-950 border border-neutral-900 rounded-2xl overflow-hidden shadow-sm">
+                  <div className="p-5 border-b border-neutral-900 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                    <div>
+                      <h3 className="text-base font-bold text-white flex items-center gap-2">
+                        <span>Orphaned Catalog Products</span>
+                        <span className="px-2 py-0.5 rounded-full text-xs font-mono bg-neutral-900 text-neutral-400 border border-neutral-800">
+                          {filteredOrphaned.length} items
+                        </span>
+                      </h3>
+                      <p className="text-xs text-neutral-500 mt-0.5">
+                        These items were captured in customer carts and orders, but their catalog records are missing in Firestore.
+                      </p>
+                    </div>
+
+                    <div className="relative w-full sm:w-80">
+                      <Search className="w-4 h-4 text-neutral-500 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        placeholder="Filter by product ID, name, or order ID..."
+                        value={diagnosticSearch}
+                        onChange={(e) => setDiagnosticSearch(e.target.value)}
+                        className="w-full bg-neutral-900 border border-neutral-800 rounded-lg pl-10 pr-4 py-1.5 text-xs text-white placeholder-neutral-500 focus:outline-none focus:border-blue-500 transition-colors"
+                      />
+                    </div>
+                  </div>
+
+                  {filteredOrphaned.length > 0 ? (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left border-collapse">
+                        <thead className="bg-neutral-900/50 border-b border-neutral-900">
+                          <tr>
+                            <th className="py-3.5 px-6 text-xs font-bold text-neutral-400 uppercase tracking-widest whitespace-nowrap">Orphaned Product ID</th>
+                            <th className="py-3.5 px-6 text-xs font-bold text-neutral-400 uppercase tracking-widest whitespace-nowrap">Captured Name</th>
+                            <th className="py-3.5 px-6 text-xs font-bold text-neutral-400 uppercase tracking-widest whitespace-nowrap">Recorded Unit Price</th>
+                            <th className="py-3.5 px-6 text-xs font-bold text-neutral-400 uppercase tracking-widest whitespace-nowrap">Order Count</th>
+                            <th className="py-3.5 px-6 text-xs font-bold text-neutral-400 uppercase tracking-widest min-w-[240px]">Referenced Invoices</th>
+                            <th className="py-3.5 px-6 text-xs font-bold text-neutral-400 uppercase tracking-widest whitespace-nowrap">Status</th>
+                            <th className="py-3.5 px-6 text-right text-xs font-bold text-neutral-400 uppercase tracking-widest whitespace-nowrap">Action</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-neutral-900/50">
+                          {filteredOrphaned.map((orphaned) => {
+                            const isRestoring = restoringProductId === orphaned.id;
+
+                            return (
+                              <tr key={orphaned.id} className="hover:bg-neutral-900/30 transition-colors">
+                                <td className="py-4 px-6 font-mono text-sm text-amber-400 font-bold whitespace-nowrap">
+                                  {orphaned.id}
+                                </td>
+                                <td className="py-4 px-6 text-sm text-white font-medium whitespace-nowrap">
+                                  {orphaned.name}
+                                </td>
+                                <td className="py-4 px-6 text-sm font-mono text-neutral-300 whitespace-nowrap">
+                                  ₦{(orphaned.price || 0).toLocaleString()}
+                                </td>
+                                <td className="py-4 px-6 text-sm text-neutral-400 whitespace-nowrap">
+                                  <span className="font-mono font-bold text-white">{orphaned.orders.length}</span> orders ({orphaned.totalQuantityOrdered} units)
+                                </td>
+                                <td className="py-4 px-6 text-sm">
+                                  <div className="flex flex-wrap gap-1.5 max-w-sm">
+                                    {orphaned.orders.map((o) => {
+                                      const matchedOrder = orders.find(ord => ord.id === o.id);
+                                      return (
+                                        <button
+                                          key={o.id}
+                                          onClick={() => {
+                                            if (matchedOrder) {
+                                              generateReceipt(matchedOrder);
+                                            }
+                                          }}
+                                          title={`Click to view invoice receipt for order ${o.id}`}
+                                          className="px-2 py-0.5 rounded text-[11px] font-mono bg-neutral-900 hover:bg-neutral-800 text-blue-400 border border-neutral-800 hover:border-blue-500/50 transition-colors cursor-pointer"
+                                        >
+                                          INV-{o.id.replace(/^TZ_?/, '')}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </td>
+                                <td className="py-4 px-6 whitespace-nowrap">
+                                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[10px] uppercase font-bold tracking-wider bg-amber-500/10 text-amber-400 border border-amber-500/20">
+                                    <AlertTriangle className="w-3 h-3" />
+                                    <span>Missing From Catalog</span>
+                                  </span>
+                                </td>
+                                <td className="py-4 px-6 text-right whitespace-nowrap">
+                                  <button
+                                    onClick={() => handleRestoreOrphanedProduct(orphaned)}
+                                    disabled={isRestoring}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600/10 hover:bg-emerald-600/20 text-emerald-400 border border-emerald-500/30 text-xs font-bold transition-all hover:scale-105 disabled:opacity-50"
+                                  >
+                                    <Wrench className="w-3.5 h-3.5" />
+                                    <span>{isRestoring ? 'Restoring...' : 'Quick-Restore to Catalog'}</span>
+                                  </button>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div className="py-16 px-4 text-center">
+                      <div className="w-14 h-14 rounded-full bg-emerald-500/10 border border-emerald-500/20 flex items-center justify-center text-emerald-400 mx-auto mb-4">
+                        <CheckCircle2 className="w-7 h-7" />
+                      </div>
+                      <h4 className="text-lg font-bold text-white mb-1">
+                        {diagnosticSearch ? 'No orphaned items match your search filter.' : 'All Orders & Invoices Are 100% Synchronized'}
+                      </h4>
+                      <p className="text-sm text-neutral-400 max-w-md mx-auto">
+                        {diagnosticSearch 
+                          ? 'Try adjusting your search criteria.' 
+                          : 'Every product referenced across the entire orders collection exists in the active product catalog. No orphaned IDs found.'}
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {/* Orders Integrity Breakdown */}
+                <div className="bg-neutral-950 border border-neutral-900 rounded-2xl overflow-hidden shadow-sm">
+                  <div className="p-5 border-b border-neutral-900 flex items-center justify-between">
+                    <div>
+                      <h3 className="text-base font-bold text-white flex items-center gap-2">
+                        <span>Audited Invoices Integrity Log</span>
+                        <span className="px-2 py-0.5 rounded-full text-xs font-mono bg-neutral-900 text-neutral-400 border border-neutral-800">
+                          {orders.length} Orders
+                        </span>
+                      </h3>
+                      <p className="text-xs text-neutral-500 mt-0.5">
+                        Live verification of all order records and their item catalog health.
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="overflow-x-auto max-h-96">
+                    <table className="w-full text-left border-collapse">
+                      <thead className="bg-neutral-900/50 border-b border-neutral-900 sticky top-0 z-10 backdrop-blur-sm">
+                        <tr>
+                          <th className="py-3 px-6 text-xs font-bold text-neutral-400 uppercase tracking-widest whitespace-nowrap">Invoice ID</th>
+                          <th className="py-3 px-6 text-xs font-bold text-neutral-400 uppercase tracking-widest whitespace-nowrap">Date</th>
+                          <th className="py-3 px-6 text-xs font-bold text-neutral-400 uppercase tracking-widest whitespace-nowrap">Customer</th>
+                          <th className="py-3 px-6 text-xs font-bold text-neutral-400 uppercase tracking-widest whitespace-nowrap">Total</th>
+                          <th className="py-3 px-6 text-xs font-bold text-neutral-400 uppercase tracking-widest whitespace-nowrap">Integrity Status</th>
+                          <th className="py-3 px-6 text-right text-xs font-bold text-neutral-400 uppercase tracking-widest whitespace-nowrap">Receipt</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-neutral-900/50">
+                        {orders.map((order) => {
+                          const orderItems = order.items || [];
+                          const hasOrphanedItem = orderItems.some((item: any) => !products.some(p => p.id === item.id));
+
+                          return (
+                            <tr key={order.id} className="hover:bg-neutral-900/30 transition-colors">
+                              <td className="py-3 px-6 font-mono text-xs text-white font-bold whitespace-nowrap">
+                                INV-{order.id.replace(/^TZ_?/, '')}
+                              </td>
+                              <td className="py-3 px-6 text-xs text-neutral-400 whitespace-nowrap">
+                                {order.orderDate ? new Date(order.orderDate).toLocaleDateString() : 'N/A'}
+                              </td>
+                              <td className="py-3 px-6 text-xs text-neutral-300">
+                                {order.fullname || order.email || 'Customer'}
+                              </td>
+                              <td className="py-3 px-6 font-mono text-xs font-bold text-white whitespace-nowrap">
+                                ₦{(order.total || 0).toLocaleString()}
+                              </td>
+                              <td className="py-3 px-6 whitespace-nowrap">
+                                {hasOrphanedItem ? (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] uppercase font-bold tracking-wider bg-amber-500/10 text-amber-400 border border-amber-500/20">
+                                    <AlertTriangle className="w-3 h-3" />
+                                    <span>Contains Orphaned Item</span>
+                                  </span>
+                                ) : (
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] uppercase font-bold tracking-wider bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                                    <Check className="w-3 h-3" />
+                                    <span>All Items Verified</span>
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-3 px-6 text-right whitespace-nowrap">
+                                <button
+                                  onClick={() => generateReceipt(order)}
+                                  className="text-blue-400 hover:text-blue-300 text-xs font-bold transition-colors"
+                                >
+                                  View Receipt
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* CUSTOMER INQUIRIES & MESSAGES INBOX TAB */}
+          {activeTab === 'messages' && (
+            <AdminContactMessages onUnreadCountChange={setUnreadInquiriesCount} />
+          )}
+
+          {/* STORE SETTINGS & WHATSAPP CONFIGURATION TAB */}
+          {activeTab === 'store-settings' && (
+            <AdminStoreSettings />
           )}
 
           {/* OTHER PLACEHOLDER TABS */}
