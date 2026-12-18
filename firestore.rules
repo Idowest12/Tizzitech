@@ -28,14 +28,17 @@ service cloud.firestore {
       return request.auth != null && request.auth.uid == userId;
     }
 
-    // Admins registry: authenticated users can read to verify access; only super administrators can write.
+    // Admins registry: restricted strictly to super administrators.
     match /admins/{adminId} {
-      allow read: if request.auth != null;
-      allow write: if isSuperAdmin();
+      allow read, write: if isSuperAdmin();
     }
 
-    // Admin OTP credentials & Admin active sessions:
-    // Only accessible by super admin or internal server logic (bypasses direct public tampering)
+    // Admin password hashes & encrypted TOTP 2FA secrets: server/super-admin only.
+    match /admin_credentials/{credId} {
+      allow read, write: if isSuperAdmin();
+    }
+
+    // Admin active sessions & legacy OTP collection: super-admin / server only.
     match /admin_otps/{otpId} {
       allow read, write: if isSuperAdmin();
     }

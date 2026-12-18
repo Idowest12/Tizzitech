@@ -130,12 +130,32 @@
         "lastIp": { "type": "string" }
       },
       "required": ["scope", "email", "failedAttempts", "lockedUntil"]
+    },
+    "AdminCredential": {
+      "title": "AdminCredential",
+      "description": "Server-managed administrator password hash (bcrypt) and AES-256-GCM encrypted TOTP 2FA configuration.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string" },
+        "passwordHash": { "type": "string" },
+        "passwordUpdatedAt": { "type": "string" },
+        "totpEnabled": { "type": "boolean" },
+        "totpSecretEnc": { "type": "string" },
+        "pendingTotpSecretEnc": { "type": "string" },
+        "lastTotpStep": { "type": "number" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["email", "totpEnabled", "updatedAt"]
     }
   },
   "firestore": {
     "admin_audit_logs/{logId}": {
       "schema": { "$ref": "#/entities/AdminAuditLog" },
-      "description": "Audit trail of administrator login, OTP, passkey, and session authentication attempts."
+      "description": "Audit trail of administrator authentication and security events."
+    },
+    "admin_credentials/{credId}": {
+      "schema": { "$ref": "#/entities/AdminCredential" },
+      "description": "Server-only administrator password hashes and encrypted TOTP 2FA secrets."
     },
     "products/{productId}": {
       "schema": { "$ref": "#/entities/Product" },

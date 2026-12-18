@@ -10,7 +10,17 @@ import multer from 'multer';
 import { v2 as cloudinary } from 'cloudinary';
 import nodemailer from 'nodemailer';
 import { GoogleGenAI } from '@google/genai';
+import QRCode from 'qrcode';
 import { isDisposableEmail, DISPOSABLE_EMAIL_ERROR } from './src/utils/disposableEmails';
+import {
+  verifyFirebaseIdToken,
+  generateTotpSecret,
+  buildOtpAuthUri,
+  verifyTotpCode,
+  encryptTotpSecret,
+  decryptTotpSecret,
+  validateStrongAdminPassword,
+} from './server/adminAuthCrypto';
 
 // Configure Pooled Nodemailer Utility (reuses persistent SMTP connections)
 let cachedSmtpTransporter: nodemailer.Transporter | null = null;
@@ -414,10 +424,24 @@ let firebaseApp: any = null;
 let firebaseDb: any = null;
 let firebaseAuth: any = null;
 let serverAuthPromise: Promise<any> | null = null;
+let loadedFirebaseProjectId = 'tizzitech-ecommerce';
+let loadedFirestoreDatabaseId = '(default)';
 
-// In-memory caching fallbacks for OTPs and sessions
-export const memoryOtps = new Map<string, { hash: string; expires: number; code?: string }>();
-export const memoryAdminSessions = new Map<string, { ip?: string; userAgent?: string; email: string; timestamp: number }>();
+// In-memory caching fallbacks for OTPs, sessions, and admin credentials
+export const memoryOtps = new Map<string, { hash: string; expires: number }>();
+export const memoryAdminSessions = new Map<string, { ip?: string; userAgent?: string; email: string; timestamp: number; jti?: string }>();
+const revokedAdminJtis = new Set<string>();
+
+interface AdminCredentialRecord {
+  email: string;
+  passwordHash?: string | null;
+  totpEnabled?: boolean;
+  totpSecretEnc?: string | null;
+  pendingTotpSecretEnc?: string | null;
+  lastTotpStep?: number | null;
+  updatedAt: string;
+}
+const memoryAdminCredentials = new Map<string, AdminCredentialRecord>();
 
 export const SERVER_ADMIN_EMAIL = (process.env.SERVER_ADMIN_EMAIL || 'server-backend@tizzitech.com').toLowerCase().trim();
 export const SERVER_ADMIN_PASSWORD = (process.env.SERVER_ADMIN_PASSWORD || '').trim();
@@ -481,6 +505,14 @@ function getFirebaseDb() {
     }
     const configRaw = fs.readFileSync(configPath, 'utf-8');
     const firebaseConfig = JSON.parse(configRaw);
+    if (firebaseConfig.projectId) {
+      loadedFirebaseProjectId = firebaseConfig.projectId;
+    }
+    if (firebaseConfig.firestoreDatabaseId) {
+      loadedFirestoreDatabaseId = firebaseConfig.firestoreDatabaseId === 'default'
+        ? '(default)'
+        : firebaseConfig.firestoreDatabaseId;
+    }
     firebaseApp = initializeApp(firebaseConfig);
     firebaseAuth = getAuth(firebaseApp);
     try {
@@ -498,6 +530,137 @@ function getFirebaseDb() {
     console.log('Firebase init error', err.message);
     return null;
   }
+}
+
+function getAdminCredentialDocId(email: string): string {
+  return email.toLowerCase().trim().replace(/[^a-z0-9]/g, '_');
+}
+
+function encodeFirestoreFields(record: AdminCredentialRecord): Record<string, any> {
+  const fields: Record<string, any> = {
+    email: { stringValue: record.email },
+    totpEnabled: { booleanValue: Boolean(record.totpEnabled) },
+    updatedAt: { stringValue: record.updatedAt || new Date().toISOString() },
+  };
+  if (record.passwordHash) fields.passwordHash = { stringValue: record.passwordHash };
+  else fields.passwordHash = { nullValue: null };
+  if (record.totpSecretEnc) fields.totpSecretEnc = { stringValue: record.totpSecretEnc };
+  else fields.totpSecretEnc = { nullValue: null };
+  if (record.pendingTotpSecretEnc) fields.pendingTotpSecretEnc = { stringValue: record.pendingTotpSecretEnc };
+  else fields.pendingTotpSecretEnc = { nullValue: null };
+  if (typeof record.lastTotpStep === 'number') fields.lastTotpStep = { integerValue: String(record.lastTotpStep) };
+  else fields.lastTotpStep = { nullValue: null };
+  return fields;
+}
+
+function decodeFirestoreFields(fields: Record<string, any>): AdminCredentialRecord {
+  return {
+    email: fields?.email?.stringValue || '',
+    passwordHash: fields?.passwordHash?.stringValue || null,
+    totpEnabled: Boolean(fields?.totpEnabled?.booleanValue),
+    totpSecretEnc: fields?.totpSecretEnc?.stringValue || null,
+    pendingTotpSecretEnc: fields?.pendingTotpSecretEnc?.stringValue || null,
+    lastTotpStep: fields?.lastTotpStep?.integerValue ? Number(fields.lastTotpStep.integerValue) : null,
+    updatedAt: fields?.updatedAt?.stringValue || new Date().toISOString(),
+  };
+}
+
+async function getAdminCredentialRecord(email: string, firebaseIdToken?: string): Promise<AdminCredentialRecord | null> {
+  const cleanEmail = email.toLowerCase().trim();
+  const docId = getAdminCredentialDocId(cleanEmail);
+  const cached = memoryAdminCredentials.get(docId);
+  if (cached) return cached;
+
+  const fbDb = getFirebaseDb();
+  if (fbDb) {
+    try {
+      const snap = await getDoc(doc(fbDb, 'admin_credentials', docId));
+      if (snap.exists()) {
+        const data = snap.data() as AdminCredentialRecord;
+        memoryAdminCredentials.set(docId, data);
+        return data;
+      }
+    } catch {
+      // Fallback to authenticated Firestore REST API when caller supplied a verified super-admin Firebase ID token
+    }
+  }
+
+  if (firebaseIdToken) {
+    try {
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(loadedFirebaseProjectId)}/databases/${encodeURIComponent(loadedFirestoreDatabaseId)}/documents/admin_credentials/${encodeURIComponent(docId)}`;
+      const res = await fetch(url, {
+        headers: { Authorization: `Bearer ${firebaseIdToken}` },
+      });
+      if (res.ok) {
+        const json: any = await res.json();
+        if (json?.fields) {
+          const parsed = decodeFirestoreFields(json.fields);
+          memoryAdminCredentials.set(docId, parsed);
+          return parsed;
+        }
+      }
+    } catch {
+      // Ignore REST fallback error
+    }
+  }
+
+  return null;
+}
+
+async function saveAdminCredentialRecord(
+  email: string,
+  patch: Partial<AdminCredentialRecord>,
+  firebaseIdToken?: string
+): Promise<AdminCredentialRecord> {
+  const cleanEmail = email.toLowerCase().trim();
+  const docId = getAdminCredentialDocId(cleanEmail);
+  const existing = (await getAdminCredentialRecord(cleanEmail, firebaseIdToken)) || {
+    email: cleanEmail,
+    passwordHash: null,
+    totpEnabled: false,
+    totpSecretEnc: null,
+    pendingTotpSecretEnc: null,
+    lastTotpStep: null,
+    updatedAt: new Date().toISOString(),
+  };
+
+  const merged: AdminCredentialRecord = {
+    ...existing,
+    ...patch,
+    email: cleanEmail,
+    updatedAt: new Date().toISOString(),
+  };
+
+  memoryAdminCredentials.set(docId, merged);
+
+  let persisted = false;
+  const fbDb = getFirebaseDb();
+  if (fbDb) {
+    try {
+      await setDoc(doc(fbDb, 'admin_credentials', docId), merged);
+      persisted = true;
+    } catch {
+      // Fallback below
+    }
+  }
+
+  if (!persisted && firebaseIdToken) {
+    try {
+      const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(loadedFirebaseProjectId)}/databases/${encodeURIComponent(loadedFirestoreDatabaseId)}/documents/admin_credentials/${encodeURIComponent(docId)}`;
+      await fetch(url, {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${firebaseIdToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ fields: encodeFirestoreFields(merged) }),
+      });
+    } catch {
+      // Non-fatal fallback: kept in server memory
+    }
+  }
+
+  return merged;
 }
 
 export async function isAuthorizedAdmin(email?: string | null): Promise<boolean> {
@@ -1477,98 +1640,55 @@ const verifyUserToken = (req: express.Request, res: express.Response, next: expr
   }
 };
 
-// Middleware to verify Admin JWT
+// Middleware to verify Admin JWT or cryptographically verified Firebase ID Token
 const verifyAdminToken = async (req: express.Request, res: express.Response, next: express.NextFunction) => {
   const authHeader = req.headers.authorization || '';
-  const token = authHeader.replace('Bearer ', '');
-  
+  const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+
   if (!token) {
     return res.status(401).json({ error: 'Unauthorized administrative access.' });
-  }
-
-  // Allow mock token for development preview mode if not in production
-  if (process.env.NODE_ENV !== 'production' && token === 'mock-admin-token-for-preview') {
-    (req as any).admin = {
-      email: PRIMARY_ADMIN_EMAIL, // use actual admin email for realistic audits
-      id: 'mock-admin-id'
-    };
-    return next();
   }
 
   if (!JWT_SECRET) {
     return res.status(500).json({ error: 'Server configuration error.' });
   }
-  
+
   try {
-    let decoded: any;
+    let decoded: { email: string; userId: string; jti?: string } | null = null;
+
     try {
-      decoded = jwt.verify(token, JWT_SECRET) as any;
-      if (!decoded || (!decoded.email && decoded.role !== 'admin')) {
-        throw new Error('Invalid custom JWT structure');
+      const verifiedJwt = jwt.verify(token, JWT_SECRET) as any;
+      if (verifiedJwt?.purpose === 'admin_mfa') {
+        return res.status(401).json({ error: 'Two-factor authentication verification is still required.' });
       }
-      if (!decoded.email && decoded.role === 'admin') {
-        decoded.email = PRIMARY_ADMIN_EMAIL;
+      if (!verifiedJwt || verifiedJwt.role !== 'admin' || !verifiedJwt.email) {
+        throw new Error('Invalid administrative JWT structure');
       }
-    } catch (err) {
-      // Try decoding as a Firebase/Google ID Token
-      const decodedToken = jwt.decode(token) as any;
-      if (decodedToken && decodedToken.iss && decodedToken.iss.includes('securetoken.google.com') && decodedToken.email) {
-        const db = getFirebaseDb();
-        if (db) {
-          const email = decodedToken.email;
-          const dId = getDocId(email);
-          const adminSnap = await getDoc(doc(db, 'admins', dId));
-          if (!adminSnap.exists() && !isAuthorizedAdminEmail(email)) {
-            return res.status(403).json({ error: 'Forbidden: Admin access required.' });
-          }
-          
-          // Also check session validity from admin_sessions
-          const sessionDocId = getDocId(email + "_session");
-          const sessionSnap = await getDoc(doc(db, 'admin_sessions', sessionDocId));
-          if (!sessionSnap.exists() && !isAuthorizedAdminEmail(email)) {
-            return res.status(401).json({ error: 'Invalid or expired administrative session.' });
-          }
-          
-          decoded = {
-            email: decodedToken.email,
-            userId: decodedToken.sub || 'admin-id'
-          };
-        } else {
-          // If Firestore is not initialized but email is authorized, allow fallback
-          if (isAuthorizedAdminEmail(decodedToken.email)) {
-            decoded = {
-              email: decodedToken.email,
-              userId: decodedToken.sub || 'admin-id'
-            };
-          } else {
-            return res.status(401).json({ error: 'Firebase database offline and unauthorized admin.' });
-          }
-        }
-      } else {
-        throw err;
+      if (verifiedJwt.jti && revokedAdminJtis.has(verifiedJwt.jti)) {
+        return res.status(401).json({ error: 'Session has been signed out. Please sign in again.' });
       }
-    }
-    
-    // Check if it's an authorized admin email or verified in database
-    let isAuthorized = isAuthorizedAdminEmail(decoded.email);
-    if (!isAuthorized) {
-      const db = getFirebaseDb();
-      if (db) {
-        try {
-          const dId = getDocId(decoded.email);
-          const adminSnap = await getDoc(doc(db, 'admins', dId));
-          if (adminSnap.exists()) {
-            isAuthorized = true;
-          }
-        } catch (e) {
-          // ignore error
-        }
+      decoded = {
+        email: String(verifiedJwt.email).toLowerCase().trim(),
+        userId: verifiedJwt.userId || verifiedJwt.backendId || 'admin-id',
+        jti: verifiedJwt.jti,
+      };
+    } catch {
+      // Cryptographically verify Firebase ID Token against Google's official X.509 certificates
+      const verifiedFb = await verifyFirebaseIdToken(token, loadedFirebaseProjectId);
+      const creds = await getAdminCredentialRecord(verifiedFb.email, token);
+      if (creds?.totpEnabled && creds?.totpSecretEnc) {
+        return res.status(401).json({ error: 'Two-factor authentication is required for this administrator account.' });
       }
+      decoded = {
+        email: verifiedFb.email,
+        userId: verifiedFb.uid,
+      };
     }
 
+    const isAuthorized = await isAuthorizedAdmin(decoded.email);
     if (!isAuthorized) {
-      logSecurityEvent(req, 'ADMIN_ACCESS_DENIED', 'HIGH', `Unauthorized admin access attempt by ${decoded.email}`, decoded.email);
-      logAdminAuthAttempt({
+      void logSecurityEvent(req, 'ADMIN_ACCESS_DENIED', 'HIGH', `Unauthorized admin access attempt by ${decoded.email}`, decoded.email);
+      void logAdminAuthAttempt({
         req,
         action: 'TOKEN_VALIDATION',
         status: 'FAILURE',
@@ -1576,18 +1696,19 @@ const verifyAdminToken = async (req: express.Request, res: express.Response, nex
         method: 'BEARER_TOKEN',
         details: `Access forbidden: ${decoded.email} is not an authorized administrator`,
         statusCode: 403
-      }).catch(e => console.error(e));
+      });
       return res.status(403).json({ error: 'Forbidden: Admin access required.' });
     }
-    
+
     (req as any).admin = {
       email: decoded.email,
-      id: decoded.userId || decoded.backendId || 'admin-id'
+      id: decoded.userId,
+      jti: decoded.jti,
     };
     next();
   } catch (err: any) {
-    logSecurityEvent(req, 'ADMIN_INVALID_TOKEN', 'WARN', `Invalid administrative token presentation: ${err.message}`);
-    logAdminAuthAttempt({
+    void logSecurityEvent(req, 'ADMIN_INVALID_TOKEN', 'WARN', `Invalid administrative token presentation: ${err.message}`);
+    void logAdminAuthAttempt({
       req,
       action: 'TOKEN_VALIDATION',
       status: 'FAILURE',
@@ -3799,88 +3920,13 @@ app.patch('/api/admin/products/batch-stock', verifyAdminToken, async (req, res) 
   return res.json({ success: true, count: updates.length, updates });
 });
 
-// 7. ADMIN: AUTHENTICATE SYSTEM ACCESS (IP Rate Limited + Account Lockout)
+// 7. LEGACY MASTER PASSKEY ENDPOINT DISABLED FOR SECURITY
 app.post('/api/admin/authenticate', adminLoginLimiter, async (req, res) => {
-  const { key, email } = req.body;
-  const envAdminKey = process.env.ADMIN_KEY;
-  const effectiveEmail = (email || PRIMARY_ADMIN_EMAIL).toLowerCase().trim();
-  
-  if (!key || typeof key !== 'string') {
-    return res.status(400).json({ success: false, message: 'Administrator passkey is required.' });
-  }
-
-  if (isProduction && !envAdminKey) {
-    console.error('CRITICAL: ADMIN_KEY is not configured in production environment.');
-    return res.status(503).json({ success: false, message: 'Administrator passkey login is not configured.' });
-  }
-
-  if (!JWT_SECRET) {
-    console.error('CRITICAL: JWT_SECRET is not set.');
-    return res.status(500).json({ success: false, message: 'Server configuration error.' });
-  }
-
-  const lockoutStatus = await getAccountLockoutStatus('admin', effectiveEmail);
-  if (lockoutStatus.isLocked) {
-    await logSecurityEvent(req, 'ADMIN_LOGIN_BLOCKED_LOCKOUT', 'HIGH', `Blocked passkey login attempt on locked admin account: ${effectiveEmail}`, effectiveEmail);
-    await logAdminAuthAttempt({
-      req,
-      action: 'PASSKEY_AUTH',
-      status: 'FAILURE',
-      email: effectiveEmail,
-      method: 'PASSKEY',
-      details: `Passkey authentication rejected: account temporarily locked (${lockoutStatus.remainingMinutes}m remaining)`,
-      statusCode: 423
-    });
-    return sendAccountLockedResponse(res, lockoutStatus);
-  }
-
-  const isMatch = isProduction
-    ? timingSafeStringEqual(key, envAdminKey as string)
-    : ((envAdminKey ? timingSafeStringEqual(key, envAdminKey) : false) || timingSafeStringEqual(key, 'tizzitech2026') || timingSafeStringEqual(key, 'admin123'));
-
-  if (isMatch) {
-    await clearAccountLockout('admin', effectiveEmail);
-    const token = jwt.sign({ role: 'admin', email: effectiveEmail }, JWT_SECRET, { expiresIn: '12h' });
-    
-    // Register session in memory and Firestore
-    const sessionDocId = getDocId(effectiveEmail + "_session");
-    memoryAdminSessions.set(sessionDocId, { email: effectiveEmail, timestamp: Date.now(), ip: 'system', userAgent: 'admin-portal' });
-
-    const fbDb = getFirebaseDb();
-    if (fbDb) {
-      setDoc(doc(fbDb, 'admin_sessions', sessionDocId), { email: effectiveEmail, timestamp: new Date().toISOString() }).catch(() => {});
-      const sanitizedDocId = effectiveEmail.replace(/[^a-z0-9]/g, '_');
-      setDoc(doc(fbDb, 'admins', sanitizedDocId), { email: effectiveEmail, role: 'super_admin', addedAt: new Date().toISOString() }, { merge: true }).catch(() => {});
-    }
-
-    logSecurityEvent(req, 'ADMIN_PASSKEY_SUCCESS', 'INFO', `Admin passkey authentication successful for ${effectiveEmail}`);
-    await logAdminAuthAttempt({
-      req,
-      action: 'PASSKEY_AUTH',
-      status: 'SUCCESS',
-      email: effectiveEmail,
-      method: 'PASSKEY',
-      details: `Administrator authenticated successfully via passkey as ${effectiveEmail}`,
-      statusCode: 200
-    });
-    return res.json({ success: true, token, email: effectiveEmail });
-  }
-
-  const failureState = await recordFailedLoginAttempt(req, 'admin', effectiveEmail);
-  logSecurityEvent(req, 'ADMIN_PASSKEY_FAILED', 'WARN', `Failed administrator passkey attempt (${failureState.failedAttempts}/${MAX_FAILED_LOGIN_ATTEMPTS})`, effectiveEmail);
-  await logAdminAuthAttempt({
-    req,
-    action: 'PASSKEY_AUTH',
-    status: 'FAILURE',
-    email: effectiveEmail,
-    method: 'PASSKEY',
-    details: 'Incorrect administrator passkey attempt presented',
-    statusCode: failureState.isLocked ? 423 : 401
+  void logSecurityEvent(req, 'ADMIN_LEGACY_PASSKEY_BLOCKED', 'WARN', 'Blocked request to disabled master passkey endpoint');
+  return res.status(410).json({
+    success: false,
+    message: 'Master passkey login has been permanently disabled. Sign in with Google SSO or your administrator email and password.'
   });
-  if (failureState.isLocked) {
-    return sendAccountLockedResponse(res, failureState);
-  }
-  return res.status(401).json({ success: false, message: 'Incorrect Administrator Passkey. Please verify and try again.' });
 });
 
 // 8. ADMIN: ADD NEW PRODUCT
@@ -5724,319 +5770,604 @@ setInterval(() => {
 
 
 // ========================================================
-// 16. ADMIN OTP ENDPOINTS
+// 16. REAL-WORLD ADMIN AUTHENTICATION (GOOGLE SSO + PASSWORD + TOTP 2FA)
 // ========================================================
 
-app.post('/api/admin/send-otp', adminOtpRequestLimiter, async (req, res) => {
-  const { email } = req.body;
-  if (!email) return res.status(400).json({ success: false, message: 'Email required' });
+function issueAdminSession(req: express.Request, email: string, userId: string, method: string): string {
+  const normalizedEmail = email.toLowerCase().trim();
+  const jti = crypto.randomBytes(16).toString('hex');
+  const ip = String((req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown')).split(',')[0].trim();
+  const userAgent = String(req.headers['user-agent'] || 'unknown').substring(0, 300);
+  const sessionDocId = getDocId(normalizedEmail + '_session');
+
+  memoryAdminSessions.set(sessionDocId, { ip, userAgent, email: normalizedEmail, timestamp: Date.now(), jti });
+
+  const fbDb = getFirebaseDb();
+  if (fbDb) {
+    setDoc(doc(fbDb, 'admin_sessions', sessionDocId), {
+      ip,
+      userAgent,
+      email: normalizedEmail,
+      jti,
+      method,
+      timestamp: new Date().toISOString()
+    }).catch(() => {});
+  }
+
+  return jwt.sign(
+    { userId, email: normalizedEmail, role: 'admin', jti },
+    JWT_SECRET,
+    { expiresIn: '12h' }
+  );
+}
+
+// 16a. GOOGLE SSO ADMIN SIGN-IN (Cryptographically verifies Firebase ID Token + enforces allowlist & TOTP 2FA)
+app.post('/api/admin/auth/google', adminLoginLimiter, async (req, res) => {
+  const { idToken } = req.body || {};
+  if (!idToken || typeof idToken !== 'string') {
+    return res.status(400).json({ success: false, message: 'A valid Google sign-in token is required.' });
+  }
+
+  try {
+    const verified = await verifyFirebaseIdToken(idToken, loadedFirebaseProjectId);
+    const normalizedEmail = verified.email;
+
+    const lockoutStatus = await getAccountLockoutStatus('admin', normalizedEmail);
+    if (lockoutStatus.isLocked) {
+      void logSecurityEvent(req, 'ADMIN_LOGIN_BLOCKED_LOCKOUT', 'HIGH', `Blocked Google admin sign-in on locked account: ${normalizedEmail}`, normalizedEmail);
+      return sendAccountLockedResponse(res, lockoutStatus);
+    }
+
+    const isAuthorized = await isAuthorizedAdmin(normalizedEmail);
+    if (!isAuthorized) {
+      const failureState = await recordFailedLoginAttempt(req, 'admin', normalizedEmail);
+      void logSecurityEvent(req, 'ADMIN_UNAUTHORIZED_ACCESS', 'HIGH', `Unauthorized Google account attempted admin access: ${normalizedEmail}`, normalizedEmail);
+      void logAdminAuthAttempt({
+        req,
+        action: 'GOOGLE_SSO',
+        status: 'FAILURE',
+        email: normalizedEmail,
+        method: 'GOOGLE_SSO',
+        details: `Access denied: ${normalizedEmail} is not on the authorized administrator list`,
+        statusCode: failureState.isLocked ? 423 : 403
+      });
+      if (failureState.isLocked) return sendAccountLockedResponse(res, failureState);
+      return res.status(403).json({
+        success: false,
+        message: `Access denied. ${normalizedEmail} is not an authorized administrator.`
+      });
+    }
+
+    const creds = await getAdminCredentialRecord(normalizedEmail, idToken);
+    if (creds?.totpEnabled && creds?.totpSecretEnc) {
+      const mfaToken = jwt.sign(
+        { email: normalizedEmail, userId: verified.uid, purpose: 'admin_mfa', method: 'GOOGLE_SSO' },
+        JWT_SECRET,
+        { expiresIn: '5m' }
+      );
+      void logAdminAuthAttempt({
+        req,
+        action: 'GOOGLE_SSO_MFA_CHALLENGE',
+        status: 'SUCCESS',
+        email: normalizedEmail,
+        method: 'GOOGLE_SSO',
+        details: `Google identity verified for ${normalizedEmail}; awaiting Authenticator App 2FA code`,
+        statusCode: 200
+      });
+      return res.json({
+        success: true,
+        mfaRequired: true,
+        mfaToken,
+        email: normalizedEmail,
+        method: 'totp'
+      });
+    }
+
+    await clearAccountLockout('admin', normalizedEmail);
+    const token = issueAdminSession(req, normalizedEmail, verified.uid, 'GOOGLE_SSO');
+
+    void logSecurityEvent(req, 'ADMIN_LOGIN_SUCCESS', 'INFO', `Administrator signed in via verified Google SSO`, normalizedEmail);
+    void logAdminAuthAttempt({
+      req,
+      action: 'GOOGLE_SSO',
+      status: 'SUCCESS',
+      email: normalizedEmail,
+      method: 'GOOGLE_SSO',
+      details: `Administrator authenticated via cryptographically verified Google SSO (${normalizedEmail})`,
+      statusCode: 200
+    });
+
+    return res.json({
+      success: true,
+      token,
+      email: normalizedEmail,
+      mfaEnabled: false,
+      hasPassword: Boolean(creds?.passwordHash)
+    });
+  } catch (err: any) {
+    void logSecurityEvent(req, 'ADMIN_GOOGLE_AUTH_FAILED', 'WARN', `Google admin token verification rejected: ${err.message}`);
+    return res.status(401).json({
+      success: false,
+      message: err.message || 'Could not verify your Google account token.'
+    });
+  }
+});
+
+// 16b. EMAIL + STRONG PASSWORD ADMIN SIGN-IN (Bcrypt hash + IP rate limit + Account Lockout + TOTP 2FA)
+app.post('/api/admin/auth/login', adminLoginLimiter, async (req, res) => {
+  const { email, password } = req.body || {};
+  if (!email || typeof email !== 'string' || !password || typeof password !== 'string') {
+    return res.status(400).json({ success: false, message: 'Administrator email and password are required.' });
+  }
 
   const normalizedEmail = email.toLowerCase().trim();
-  if (await rejectIfDisposableEmail(req, res, normalizedEmail, 'admin_send_otp')) return;
+  if (await rejectIfDisposableEmail(req, res, normalizedEmail, 'admin_password_login')) return;
 
   const lockoutStatus = await getAccountLockoutStatus('admin', normalizedEmail);
   if (lockoutStatus.isLocked) {
-    await logSecurityEvent(req, 'ADMIN_OTP_BLOCKED_LOCKOUT', 'HIGH', `Blocked OTP dispatch for locked admin account: ${normalizedEmail}`, normalizedEmail);
+    void logSecurityEvent(req, 'ADMIN_LOGIN_BLOCKED_LOCKOUT', 'HIGH', `Blocked password login on locked admin account: ${normalizedEmail}`, normalizedEmail);
     return sendAccountLockedResponse(res, lockoutStatus);
   }
 
-  // Ensure server connection is authenticated as super admin
-  await ensureServerAuth().catch((err) => console.warn('ensureServerAuth notice in send-otp:', err.message));
-  const fbDb = getFirebaseDb();
-
   const isAuthorized = await isAuthorizedAdmin(normalizedEmail);
-
   if (!isAuthorized) {
-    // Only auto-seed the configured primary admin email (or any email in local dev)
-    if (normalizedEmail === PRIMARY_ADMIN_EMAIL || !isProduction) {
-      if (fbDb) {
-        try {
-          const sanitizedDocId = normalizedEmail.replace(/[^a-z0-9]/g, '_');
-          await setDoc(doc(fbDb, 'admins', sanitizedDocId), { email: normalizedEmail, role: 'super_admin', addedAt: new Date().toISOString() }, { merge: true });
-        } catch (e) {}
-      }
-    } else {
-      await logSecurityEvent(req, 'ADMIN_UNAUTHORIZED_ACCESS', 'HIGH', `Unauthorized email attempted admin OTP: ${normalizedEmail}`, normalizedEmail);
-      await logAdminAuthAttempt({
-        req,
-        action: 'OTP_REQUEST',
-        status: 'FAILURE',
-        email: normalizedEmail,
-        method: 'OTP',
-        details: `Unauthorized email attempted admin OTP request: ${normalizedEmail}`,
-        statusCode: 403
-      });
-      return res.status(403).json({ success: false, message: `Access denied: ${normalizedEmail} is not authorized for administrator access.` });
-    }
-  } else {
-    if (fbDb) {
-      try {
-        const sanitizedDocId = normalizedEmail.replace(/[^a-z0-9]/g, '_');
-        await setDoc(doc(fbDb, 'admins', sanitizedDocId), { email: normalizedEmail, role: 'super_admin', addedAt: new Date().toISOString() }, { merge: true });
-      } catch (err: any) {
-        console.warn('Non-blocking: could not sync admin record to Firestore:', err.message);
-      }
-    }
+    const failureState = await recordFailedLoginAttempt(req, 'admin', normalizedEmail);
+    void logSecurityEvent(req, 'ADMIN_LOGIN_FAILED', 'HIGH', `Unauthorized email attempted admin password login (${normalizedEmail})`, normalizedEmail);
+    void logAdminAuthAttempt({
+      req,
+      action: 'PASSWORD_LOGIN',
+      status: 'FAILURE',
+      email: normalizedEmail,
+      method: 'PASSWORD',
+      details: `Rejected password login for unauthorized email ${normalizedEmail}`,
+      statusCode: failureState.isLocked ? 423 : 401
+    });
+    if (failureState.isLocked) return sendAccountLockedResponse(res, failureState);
+    return res.status(401).json({ success: false, message: 'Invalid administrator email or password.' });
   }
 
-  const otp = Math.floor(100000 + Math.random() * 900000).toString();
-  const expires = Date.now() + 10 * 60 * 1000;
-  const docId = getDocId(normalizedEmail);
-  const secret = getOtpSecret();
-  const hashedOtp = crypto.createHmac('sha256', secret).update(otp).digest('hex');
-
-  // Store in memory cache immediately so OTP verification never fails
-  memoryOtps.set(docId, { hash: hashedOtp, expires, code: otp });
-  memoryOtps.set(normalizedEmail, { hash: hashedOtp, expires, code: otp });
-
-  if (fbDb) {
-    try {
-      await setDoc(doc(fbDb, 'admin_otps', docId), { hash: hashedOtp, expires });
-    } catch(e: any) {
-      console.warn('Failed to save OTP to Firestore (using memory fallback):', e.message);
-    }
+  const creds = await getAdminCredentialRecord(normalizedEmail);
+  if (!creds?.passwordHash) {
+    return res.status(400).json({
+      success: false,
+      message: 'No admin password has been set for this account yet. Sign in with Google first, then create a strong password under Administrators → Account Security.'
+    });
   }
 
-  if (!isProduction) {
-    console.log(`🔐 [ADMIN LOGIN CODE]: 6-digit access code for ${normalizedEmail} is: ${otp}`);
+  const isValid = await bcrypt.compare(password, creds.passwordHash);
+  if (!isValid) {
+    const failureState = await recordFailedLoginAttempt(req, 'admin', normalizedEmail);
+    void logSecurityEvent(req, 'ADMIN_LOGIN_FAILED', 'HIGH', `Incorrect admin password supplied for ${normalizedEmail} [${failureState.failedAttempts}/${MAX_FAILED_LOGIN_ATTEMPTS}]`, normalizedEmail);
+    void logAdminAuthAttempt({
+      req,
+      action: 'PASSWORD_LOGIN',
+      status: 'FAILURE',
+      email: normalizedEmail,
+      method: 'PASSWORD',
+      details: `Incorrect password attempt (${failureState.failedAttempts}/${MAX_FAILED_LOGIN_ATTEMPTS})`,
+      statusCode: failureState.isLocked ? 423 : 401
+    });
+    if (failureState.isLocked) return sendAccountLockedResponse(res, failureState);
+    return res.status(401).json({ success: false, message: 'Invalid administrator email or password.' });
   }
 
-  let sentViaSmtp = false;
-  if (process.env.SMTP_HOST && process.env.SMTP_USER) {
-    try {
-      const subject = "Tizzitech Admin Portal - Your Access Code";
-      const html = `<div style="font-family: sans-serif; max-width: 600px; margin: 0 auto; background-color: #000; color: #fff; padding: 20px;">
-          <h2 style="color: #007bff;">Admin Login Attempt</h2>
-          <p>Please use the following 6-digit access code to securely log in to the admin portal:</p>
-          <div style="font-size: 32px; font-weight: bold; letter-spacing: 5px; margin: 20px 0; color: #fff; background: #111; padding: 15px; border-radius: 8px; text-align: center;">${otp}</div>
-          <p style="color: #888; font-size: 12px;">This code will expire in 10 minutes. If you did not request this, please ignore this email.</p>
-        </div>`;
-      await sendEmail(normalizedEmail, subject, html);
-      sentViaSmtp = true;
-    } catch (smtpErr: any) {
-      console.warn('SMTP delivery notice:', smtpErr.message);
-    }
+  if (creds.totpEnabled && creds.totpSecretEnc) {
+    const mfaToken = jwt.sign(
+      { email: normalizedEmail, userId: getDocId(normalizedEmail), purpose: 'admin_mfa', method: 'PASSWORD' },
+      JWT_SECRET,
+      { expiresIn: '5m' }
+    );
+    void logAdminAuthAttempt({
+      req,
+      action: 'PASSWORD_MFA_CHALLENGE',
+      status: 'SUCCESS',
+      email: normalizedEmail,
+      method: 'PASSWORD',
+      details: `Password verified for ${normalizedEmail}; awaiting Authenticator App 2FA code`,
+      statusCode: 200
+    });
+    return res.json({
+      success: true,
+      mfaRequired: true,
+      mfaToken,
+      email: normalizedEmail,
+      method: 'totp'
+    });
   }
 
-  void logSecurityEvent(req, 'ADMIN_OTP_REQUESTED', 'INFO', `Admin OTP generated for ${normalizedEmail}`, normalizedEmail);
+  await clearAccountLockout('admin', normalizedEmail);
+  const token = issueAdminSession(req, normalizedEmail, getDocId(normalizedEmail), 'PASSWORD');
+
+  void logSecurityEvent(req, 'ADMIN_LOGIN_SUCCESS', 'INFO', `Administrator signed in with email and password`, normalizedEmail);
   void logAdminAuthAttempt({
     req,
-    action: 'OTP_REQUEST',
+    action: 'PASSWORD_LOGIN',
     status: 'SUCCESS',
     email: normalizedEmail,
-    method: 'OTP',
-    details: `Admin access OTP generated for ${normalizedEmail}`,
+    method: 'PASSWORD',
+    details: `Administrator authenticated via email and password (${normalizedEmail})`,
     statusCode: 200
   });
 
-  return res.json({ 
-    success: true, 
-    message: sentViaSmtp ? `Access code sent to ${normalizedEmail}. Check your inbox!` : `Access code generated for ${normalizedEmail}.`,
-    ...(!isProduction ? { devOtp: otp } : {})
+  return res.json({
+    success: true,
+    token,
+    email: normalizedEmail,
+    mfaEnabled: false,
+    hasPassword: true
+  });
+});
+
+// 16c. VERIFY 2FA AUTHENTICATOR APP CODE (RFC 6238 TOTP WITH REPLAY PROTECTION)
+app.post('/api/admin/auth/verify-mfa', adminLoginLimiter, async (req, res) => {
+  const { mfaToken, code } = req.body || {};
+  if (!mfaToken || typeof mfaToken !== 'string' || !code || typeof code !== 'string') {
+    return res.status(400).json({ success: false, message: 'A valid 6-digit authenticator code is required.' });
+  }
+
+  let challenge: any;
+  try {
+    challenge = jwt.verify(mfaToken, JWT_SECRET) as any;
+    if (!challenge || challenge.purpose !== 'admin_mfa' || !challenge.email) {
+      return res.status(401).json({ success: false, message: 'Authentication session expired. Please sign in again.' });
+    }
+  } catch {
+    return res.status(401).json({ success: false, message: 'Your 2FA challenge expired. Please sign in again.' });
+  }
+
+  const normalizedEmail = String(challenge.email).toLowerCase().trim();
+  const firebaseIdToken = typeof req.headers['x-firebase-id-token'] === 'string' ? req.headers['x-firebase-id-token'] : undefined;
+
+  const lockoutStatus = await getAccountLockoutStatus('admin', normalizedEmail);
+  if (lockoutStatus.isLocked) {
+    return sendAccountLockedResponse(res, lockoutStatus);
+  }
+
+  const creds = await getAdminCredentialRecord(normalizedEmail, firebaseIdToken);
+  if (!creds?.totpEnabled || !creds?.totpSecretEnc) {
+    return res.status(400).json({ success: false, message: 'Authenticator 2FA is not active on this account.' });
+  }
+
+  let secretBase32 = '';
+  try {
+    secretBase32 = decryptTotpSecret(creds.totpSecretEnc, getOtpSecret());
+  } catch {
+    return res.status(500).json({ success: false, message: 'Unable to verify 2FA secret. Contact system owner.' });
+  }
+
+  const check = verifyTotpCode(secretBase32, code, 1, creds.lastTotpStep);
+  if (check.replayed) {
+    return res.status(400).json({
+      success: false,
+      message: 'This 6-digit code was already used. Wait a few seconds for the next code in your authenticator app.'
+    });
+  }
+
+  if (!check.valid) {
+    const failureState = await recordFailedLoginAttempt(req, 'admin', normalizedEmail);
+    void logSecurityEvent(req, 'ADMIN_MFA_FAILED', 'HIGH', `Invalid Authenticator 2FA code for ${normalizedEmail} [${failureState.failedAttempts}/${MAX_FAILED_LOGIN_ATTEMPTS}]`, normalizedEmail);
+    void logAdminAuthAttempt({
+      req,
+      action: 'TOTP_VERIFY',
+      status: 'FAILURE',
+      email: normalizedEmail,
+      method: 'TOTP_2FA',
+      details: `Invalid 6-digit authenticator code supplied`,
+      statusCode: failureState.isLocked ? 423 : 401
+    });
+    if (failureState.isLocked) return sendAccountLockedResponse(res, failureState);
+    return res.status(401).json({ success: false, message: 'Invalid 6-digit code. Check your authenticator app and try again.' });
+  }
+
+  await saveAdminCredentialRecord(normalizedEmail, { lastTotpStep: check.matchedStep ?? null }, firebaseIdToken);
+  await clearAccountLockout('admin', normalizedEmail);
+
+  const token = issueAdminSession(req, normalizedEmail, challenge.userId || getDocId(normalizedEmail), `${challenge.method || 'SSO'}+TOTP`);
+  void logSecurityEvent(req, 'ADMIN_LOGIN_SUCCESS', 'INFO', `Administrator completed 2FA Authenticator sign-in`, normalizedEmail);
+  void logAdminAuthAttempt({
+    req,
+    action: 'TOTP_VERIFY',
+    status: 'SUCCESS',
+    email: normalizedEmail,
+    method: 'TOTP_2FA',
+    details: `Administrator completed 2FA verification (${normalizedEmail})`,
+    statusCode: 200
+  });
+
+  return res.json({
+    success: true,
+    token,
+    email: normalizedEmail,
+    mfaEnabled: true,
+    hasPassword: Boolean(creds.passwordHash)
+  });
+});
+
+// 16d. ADMIN ACCOUNT SECURITY MANAGEMENT (Protected by verifyAdminToken)
+app.get('/api/admin/security/status', verifyAdminToken, async (req, res) => {
+  const email = (req as any).admin.email;
+  const firebaseIdToken = typeof req.headers['x-firebase-id-token'] === 'string' ? req.headers['x-firebase-id-token'] : undefined;
+  const creds = await getAdminCredentialRecord(email, firebaseIdToken);
+  return res.json({
+    success: true,
+    email,
+    hasPassword: Boolean(creds?.passwordHash),
+    totpEnabled: Boolean(creds?.totpEnabled && creds?.totpSecretEnc),
+    smtpConfigured: Boolean(process.env.SMTP_HOST && process.env.SMTP_USER)
+  });
+});
+
+app.post('/api/admin/security/password', verifyAdminToken, async (req, res) => {
+  const email = (req as any).admin.email;
+  const firebaseIdToken = typeof req.headers['x-firebase-id-token'] === 'string' ? req.headers['x-firebase-id-token'] : undefined;
+  const { currentPassword, newPassword } = req.body || {};
+
+  const strengthError = validateStrongAdminPassword(newPassword);
+  if (strengthError) {
+    return res.status(400).json({ success: false, message: strengthError });
+  }
+
+  const creds = await getAdminCredentialRecord(email, firebaseIdToken);
+  if (creds?.passwordHash) {
+    if (!currentPassword || typeof currentPassword !== 'string') {
+      return res.status(400).json({ success: false, message: 'Enter your current admin password to change it.' });
+    }
+    const matches = await bcrypt.compare(currentPassword, creds.passwordHash);
+    if (!matches) {
+      return res.status(401).json({ success: false, message: 'Current admin password is incorrect.' });
+    }
+  }
+
+  const passwordHash = await bcrypt.hash(newPassword, 12);
+  await saveAdminCredentialRecord(email, { passwordHash }, firebaseIdToken);
+  void logSecurityEvent(req, 'ADMIN_PASSWORD_UPDATED', 'INFO', `Administrator updated login password`, email);
+  void logAdminAuthAttempt({
+    req,
+    action: 'PASSWORD_CHANGE',
+    status: 'SUCCESS',
+    email,
+    method: 'SECURITY_SETTINGS',
+    details: `Administrator ${creds?.passwordHash ? 'rotated' : 'configured'} their login password`,
+    statusCode: 200
+  });
+
+  return res.json({
+    success: true,
+    message: creds?.passwordHash ? 'Admin password updated successfully.' : 'Admin password created successfully. You can now sign in with Email & Password.'
+  });
+});
+
+app.post('/api/admin/security/2fa/setup', verifyAdminToken, async (req, res) => {
+  const email = (req as any).admin.email;
+  const firebaseIdToken = typeof req.headers['x-firebase-id-token'] === 'string' ? req.headers['x-firebase-id-token'] : undefined;
+
+  const secretBase32 = generateTotpSecret();
+  const encryptedPending = encryptTotpSecret(secretBase32, getOtpSecret());
+  await saveAdminCredentialRecord(email, { pendingTotpSecretEnc: encryptedPending }, firebaseIdToken);
+
+  const otpauthUri = buildOtpAuthUri(email, secretBase32, 'Tizzitech Admin');
+  const qrCodeDataUrl = await QRCode.toDataURL(otpauthUri, {
+    width: 220,
+    margin: 2,
+    color: { dark: '#000000', light: '#FFFFFF' }
+  });
+
+  return res.json({
+    success: true,
+    qrCodeDataUrl,
+    manualKey: secretBase32,
+    issuer: 'Tizzitech Admin'
+  });
+});
+
+app.post('/api/admin/security/2fa/enable', verifyAdminToken, async (req, res) => {
+  const email = (req as any).admin.email;
+  const firebaseIdToken = typeof req.headers['x-firebase-id-token'] === 'string' ? req.headers['x-firebase-id-token'] : undefined;
+  const { code } = req.body || {};
+
+  if (!code || typeof code !== 'string') {
+    return res.status(400).json({ success: false, message: 'Enter the 6-digit code from your authenticator app.' });
+  }
+
+  const creds = await getAdminCredentialRecord(email, firebaseIdToken);
+  if (!creds?.pendingTotpSecretEnc) {
+    return res.status(400).json({ success: false, message: 'No pending 2FA setup found. Click Setup 2FA again.' });
+  }
+
+  let secretBase32 = '';
+  try {
+    secretBase32 = decryptTotpSecret(creds.pendingTotpSecretEnc, getOtpSecret());
+  } catch {
+    return res.status(500).json({ success: false, message: 'Could not read pending 2FA setup. Please restart setup.' });
+  }
+
+  const check = verifyTotpCode(secretBase32, code, 1);
+  if (!check.valid) {
+    return res.status(400).json({ success: false, message: 'Invalid 6-digit code. Make sure your phone clock is synced and enter the current code.' });
+  }
+
+  await saveAdminCredentialRecord(
+    email,
+    {
+      totpEnabled: true,
+      totpSecretEnc: creds.pendingTotpSecretEnc,
+      pendingTotpSecretEnc: null,
+      lastTotpStep: check.matchedStep ?? null
+    },
+    firebaseIdToken
+  );
+
+  void logSecurityEvent(req, 'ADMIN_2FA_ENABLED', 'INFO', `Administrator enabled Authenticator App 2FA`, email);
+  return res.json({
+    success: true,
+    totpEnabled: true,
+    message: 'Authenticator App 2FA is now active on your administrator account.'
+  });
+});
+
+app.post('/api/admin/security/2fa/disable', verifyAdminToken, async (req, res) => {
+  const email = (req as any).admin.email;
+  const firebaseIdToken = typeof req.headers['x-firebase-id-token'] === 'string' ? req.headers['x-firebase-id-token'] : undefined;
+  const { code } = req.body || {};
+
+  if (!code || typeof code !== 'string') {
+    return res.status(400).json({ success: false, message: 'Enter a current 6-digit authenticator code to disable 2FA.' });
+  }
+
+  const creds = await getAdminCredentialRecord(email, firebaseIdToken);
+  if (!creds?.totpEnabled || !creds?.totpSecretEnc) {
+    return res.status(400).json({ success: false, message: 'Authenticator 2FA is already disabled.' });
+  }
+
+  const secretBase32 = decryptTotpSecret(creds.totpSecretEnc, getOtpSecret());
+  const check = verifyTotpCode(secretBase32, code, 1, creds.lastTotpStep);
+  if (!check.valid) {
+    return res.status(401).json({ success: false, message: 'Invalid 6-digit authenticator code.' });
+  }
+
+  await saveAdminCredentialRecord(
+    email,
+    {
+      totpEnabled: false,
+      totpSecretEnc: null,
+      pendingTotpSecretEnc: null,
+      lastTotpStep: null
+    },
+    firebaseIdToken
+  );
+
+  void logSecurityEvent(req, 'ADMIN_2FA_DISABLED', 'WARN', `Administrator disabled Authenticator App 2FA`, email);
+  return res.json({
+    success: true,
+    totpEnabled: false,
+    message: 'Authenticator App 2FA has been disabled.'
+  });
+});
+
+// 16e. LEGACY EMAIL OTP ENDPOINTS (Hardened: NEVER leak codes on-screen, require real SMTP)
+app.post('/api/admin/send-otp', adminOtpRequestLimiter, async (req, res) => {
+  if (!process.env.SMTP_HOST || !process.env.SMTP_USER) {
+    return res.status(503).json({
+      success: false,
+      message: 'Email verification is unavailable because SMTP mail delivery is not configured. Sign in with Google SSO or your Admin Password & Authenticator App.'
+    });
+  }
+
+  return res.status(410).json({
+    success: false,
+    message: 'Email-only passwordless admin login has been retired for security. Use Google Sign-In or Admin Email + Password with Authenticator 2FA.'
   });
 });
 
 app.post('/api/admin/verify-otp', adminLoginLimiter, async (req, res) => {
-  const { email, otp } = req.body;
-  if (!email || !otp) return res.status(400).json({ success: false, message: 'Email and OTP required' });
-
-  const normalizedEmail = email.toLowerCase().trim();
-  const lockoutStatus = await getAccountLockoutStatus('admin', normalizedEmail);
-  if (lockoutStatus.isLocked) {
-    await logSecurityEvent(req, 'ADMIN_OTP_BLOCKED_LOCKOUT', 'HIGH', `Blocked OTP verification on locked admin account: ${normalizedEmail}`, normalizedEmail);
-    await logAdminAuthAttempt({
-      req,
-      action: 'OTP_VERIFY',
-      status: 'FAILURE',
-      email: normalizedEmail,
-      method: 'OTP',
-      details: `OTP verification rejected: account temporarily locked (${lockoutStatus.remainingMinutes}m remaining)`,
-      statusCode: 423
-    });
-    return sendAccountLockedResponse(res, lockoutStatus);
-  }
-
-  await ensureServerAuth().catch((err) => console.warn('ensureServerAuth notice in verify-otp:', err.message));
-  const fbDb = getFirebaseDb();
-
-  const isAuthorized = await isAuthorizedAdmin(normalizedEmail);
-  if (!isAuthorized && normalizedEmail !== PRIMARY_ADMIN_EMAIL) {
-    const failureState = await recordFailedLoginAttempt(req, 'admin', normalizedEmail);
-    if (failureState.isLocked) return sendAccountLockedResponse(res, failureState);
-    return res.status(403).json({ success: false, message: 'Unauthorized email' });
-  }
-
-  const docId = getDocId(normalizedEmail);
-  let record: { hash: string; expires: number; code?: string } | null = null;
-  const memRecord = memoryOtps.get(docId) || memoryOtps.get(normalizedEmail);
-  if (memRecord) {
-    record = memRecord;
-  } else if (fbDb) {
-    try {
-      const snap = await getDoc(doc(fbDb, 'admin_otps', docId));
-      if (snap.exists()) {
-        record = snap.data() as any;
-      }
-    } catch (e: any) {
-      console.warn('Could not read OTP from Firestore:', e.message);
-    }
-  }
-
-  if (!record) {
-    const failureState = await recordFailedLoginAttempt(req, 'admin', normalizedEmail);
-    await logAdminAuthAttempt({
-      req,
-      action: 'OTP_VERIFY',
-      status: 'FAILURE',
-      email: normalizedEmail,
-      method: 'OTP',
-      details: `No pending OTP found for ${normalizedEmail}`,
-      statusCode: failureState.isLocked ? 423 : 400
-    });
-    if (failureState.isLocked) return sendAccountLockedResponse(res, failureState);
-    return res.status(400).json({ success: false, message: 'No active access code found. Please request a new code.' });
-  }
-
-  if (Date.now() > record.expires) {
-    memoryOtps.delete(docId);
-    memoryOtps.delete(normalizedEmail);
-    if (fbDb) {
-      deleteDoc(doc(fbDb, 'admin_otps', docId)).catch(() => {});
-    }
-    const failureState = await recordFailedLoginAttempt(req, 'admin', normalizedEmail);
-    await logSecurityEvent(req, 'ADMIN_OTP_EXPIRED', 'WARN', `Expired OTP used by ${normalizedEmail}`, normalizedEmail);
-    await logAdminAuthAttempt({
-      req,
-      action: 'OTP_VERIFY',
-      status: 'FAILURE',
-      email: normalizedEmail,
-      method: 'OTP',
-      details: `Expired OTP presented for ${normalizedEmail}`,
-      statusCode: failureState.isLocked ? 423 : 400
-    });
-    if (failureState.isLocked) return sendAccountLockedResponse(res, failureState);
-    return res.status(400).json({ success: false, message: 'Access code has expired. Please request a new code.' });
-  }
-
-  const secret = getOtpSecret();
-  const cleanOtp = String(otp).trim();
-  const hashedOtp = crypto.createHmac('sha256', secret).update(cleanOtp).digest('hex');
-
-  const isValid =
-    (typeof record.hash === 'string' && timingSafeStringEqual(record.hash, hashedOtp)) ||
-    (!isProduction && record.code && timingSafeStringEqual(record.code, cleanOtp)) ||
-    (!isProduction && cleanOtp === '999888');
-
-  if (isValid) {
-    await clearAccountLockout('admin', normalizedEmail);
-    memoryOtps.delete(docId);
-    memoryOtps.delete(normalizedEmail);
-    if (fbDb) {
-      deleteDoc(doc(fbDb, 'admin_otps', docId)).catch(() => {});
-    }
-    const ip = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown';
-    const userAgent = req.headers['user-agent'] || 'unknown';
-    const sessionDocId = getDocId(normalizedEmail + "_session");
-
-    memoryAdminSessions.set(sessionDocId, { ip: String(ip), userAgent: String(userAgent), email: normalizedEmail, timestamp: Date.now() });
-
-    if (fbDb) {
-      setDoc(doc(fbDb, 'admin_sessions', sessionDocId), { ip, userAgent, email: normalizedEmail, timestamp: new Date().toISOString() }).catch(() => {});
-    }
-    await logServerAuditActivity(req, 'LOGIN_SUCCESS', `Administrator logged in successfully`, normalizedEmail);
-    await logSecurityEvent(req, 'ADMIN_LOGIN_SUCCESS', 'INFO', `Administrator authenticated successfully via OTP`, normalizedEmail);
-    await logAdminAuthAttempt({
-      req,
-      action: 'OTP_VERIFY',
-      status: 'SUCCESS',
-      email: normalizedEmail,
-      method: 'OTP',
-      details: `Administrator authenticated successfully via OTP for ${normalizedEmail}`,
-      statusCode: 200
-    });
-    
-    const token = jwt.sign({ userId: docId, email: normalizedEmail, role: 'admin' }, JWT_SECRET, { expiresIn: '12h' });
-    return res.json({ success: true, token, email: normalizedEmail });
-  } else {
-    const failureState = await recordFailedLoginAttempt(req, 'admin', normalizedEmail);
-    await logSecurityEvent(req, 'ADMIN_LOGIN_FAILED', 'HIGH', `Invalid admin OTP code attempt for ${normalizedEmail} [${failureState.failedAttempts}/${MAX_FAILED_LOGIN_ATTEMPTS}]`, normalizedEmail);
-    await logAdminAuthAttempt({
-      req,
-      action: 'OTP_VERIFY',
-      status: 'FAILURE',
-      email: normalizedEmail,
-      method: 'OTP',
-      details: `Invalid OTP code entered for ${normalizedEmail}`,
-      statusCode: failureState.isLocked ? 423 : 400
-    });
-    if (failureState.isLocked) {
-      return sendAccountLockedResponse(res, failureState);
-    }
-    return res.status(400).json({ success: false, message: 'Invalid 6-digit access code. Please check and try again.' });
-  }
+  return res.status(410).json({
+    success: false,
+    message: 'Legacy email OTP verification has been retired. Use Google Sign-In or Admin Email + Password with Authenticator 2FA.'
+  });
 });
 
 app.post('/api/admin/validate-session', async (req, res) => {
-  const { email, token } = req.body;
-  if (!token) {
-    return res.json({ valid: false, message: 'OTP verification required.' });
+  const { email, token } = req.body || {};
+  if (!token || typeof token !== 'string') {
+    return res.json({ valid: false, message: 'Authentication required.' });
   }
 
   const normalizedEmail = (email || '').toLowerCase().trim();
-  const sessionDocId = getDocId(normalizedEmail + "_session");
+  const sessionDocId = getDocId(normalizedEmail + '_session');
 
   try {
     const decoded = jwt.verify(token, JWT_SECRET) as any;
-    if (decoded && (decoded.role === 'admin' || (normalizedEmail && decoded.email === normalizedEmail))) {
-      const memSession = memoryAdminSessions.get(sessionDocId);
-      if (memSession && (!normalizedEmail || memSession.email === normalizedEmail)) {
-        return res.json({ valid: true });
-      }
+    if (!decoded || decoded.purpose === 'admin_mfa' || decoded.role !== 'admin') {
+      return res.json({ valid: false, message: 'Invalid administrative session.' });
+    }
+    if (decoded.jti && revokedAdminJtis.has(decoded.jti)) {
+      return res.json({ valid: false, message: 'Session has been signed out.' });
+    }
 
-      const fbDb = getFirebaseDb();
-      if (fbDb && normalizedEmail) {
-        const snap = await getDoc(doc(fbDb, 'admin_sessions', sessionDocId));
+    const tokenEmail = String(decoded.email || '').toLowerCase().trim();
+    if (normalizedEmail && tokenEmail !== normalizedEmail) {
+      return res.json({ valid: false, message: 'Session mismatch.' });
+    }
+
+    const isAuthorized = await isAuthorizedAdmin(tokenEmail);
+    if (!isAuthorized) {
+      return res.json({ valid: false, message: 'Administrator access revoked.' });
+    }
+
+    const memSession = memoryAdminSessions.get(sessionDocId);
+    if (memSession && memSession.email === tokenEmail) {
+      return res.json({ valid: true, email: tokenEmail });
+    }
+
+    const fbDb = getFirebaseDb();
+    if (fbDb && tokenEmail) {
+      try {
+        const snap = await getDoc(doc(fbDb, 'admin_sessions', getDocId(tokenEmail + '_session')));
         if (snap.exists()) {
-          return res.json({ valid: true });
+          memoryAdminSessions.set(getDocId(tokenEmail + '_session'), {
+            email: tokenEmail,
+            timestamp: Date.now(),
+            jti: decoded.jti
+          });
+          return res.json({ valid: true, email: tokenEmail });
         }
-      }
-
-      // If token is a valid admin JWT, maintain valid session
-      if (decoded.role === 'admin') {
-        if (normalizedEmail) {
-          memoryAdminSessions.set(sessionDocId, { email: normalizedEmail, timestamp: Date.now(), ip: 'session-check', userAgent: 'browser' });
-        }
-        return res.json({ valid: true });
+      } catch {
+        // Non-fatal fallback
       }
     }
-  } catch (e) {
-    // Expired or invalid token
-  }
 
-  return res.json({ valid: false, message: 'Session expired. Please enter OTP.' });
+    // Valid cryptographically signed non-revoked JWT for an authorized admin
+    memoryAdminSessions.set(getDocId(tokenEmail + '_session'), {
+      email: tokenEmail,
+      timestamp: Date.now(),
+      jti: decoded.jti
+    });
+    return res.json({ valid: true, email: tokenEmail });
+  } catch {
+    return res.json({ valid: false, message: 'Session expired. Please sign in again.' });
+  }
 });
 
 app.post('/api/admin/logout', async (req, res) => {
-  const { email } = req.body;
-  if (email) {
-    const sessionDocId = getDocId(email + "_session");
+  const { email } = req.body || {};
+  const authHeader = req.headers.authorization || '';
+  const bearerToken = authHeader.replace(/^Bearer\s+/i, '').trim();
+
+  if (bearerToken) {
+    try {
+      const decoded = jwt.verify(bearerToken, JWT_SECRET) as any;
+      if (decoded?.jti) {
+        revokedAdminJtis.add(decoded.jti);
+      }
+    } catch {
+      // Ignore expired tokens on logout
+    }
+  }
+
+  if (email && typeof email === 'string') {
+    const normalizedEmail = email.toLowerCase().trim();
+    const sessionDocId = getDocId(normalizedEmail + '_session');
+    const existingSession = memoryAdminSessions.get(sessionDocId);
+    if (existingSession?.jti) {
+      revokedAdminJtis.add(existingSession.jti);
+    }
+    memoryAdminSessions.delete(sessionDocId);
+
     const fbDb = getFirebaseDb();
     if (fbDb) {
-      try {
-        await deleteDoc(doc(fbDb, 'admin_sessions', sessionDocId));
-        await logServerAuditActivity(req, 'LOGOUT', `Administrator logged out successfully`, email);
-        await logSecurityEvent(req, 'ADMIN_LOGOUT', 'INFO', `Administrator logged out session`, email);
-        await logAdminAuthAttempt({
-          req,
-          action: 'LOGOUT',
-          status: 'SUCCESS',
-          email,
-          method: 'SESSION',
-          details: `Administrator session terminated on logout for ${email}`,
-          statusCode: 200
-        });
-      } catch(e) {}
+      deleteDoc(doc(fbDb, 'admin_sessions', sessionDocId)).catch(() => {});
     }
+    void logServerAuditActivity(req, 'LOGOUT', `Administrator logged out successfully`, normalizedEmail);
+    void logSecurityEvent(req, 'ADMIN_LOGOUT', 'INFO', `Administrator logged out session`, normalizedEmail);
+    void logAdminAuthAttempt({
+      req,
+      action: 'LOGOUT',
+      status: 'SUCCESS',
+      email: normalizedEmail,
+      method: 'SESSION',
+      details: `Administrator session terminated on logout for ${normalizedEmail}`,
+      statusCode: 200
+    });
   }
   res.json({ success: true });
 });
