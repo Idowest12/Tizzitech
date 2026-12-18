@@ -111,56 +111,57 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signInWithGoogle = async (credential: string) => {
     try {
-      // Decode the Google ID token locally to bypass the stuck backend
       const decoded: any = jwtDecode(credential);
       if (!decoded || !decoded.email) {
         throw new Error('Invalid Google credential token');
       }
 
-      // We still try to call the backend so that if the server is ever fixed, it syncs.
-      // But we DO NOT strictly require it to succeed, we will just log the error.
-      let jwtConfiguredToken = credential; // Fallback token
-      
+      let clientGeo = null;
       try {
-        let clientGeo = null;
-        try {
-          const cached = localStorage.getItem('tizzitech_client_geo');
-          if (cached) clientGeo = JSON.parse(cached);
-        } catch (e) {}
+        const cached = localStorage.getItem('tizzitech_client_geo');
+        if (cached) clientGeo = JSON.parse(cached);
+      } catch {}
 
-        const res = await fetch('/api/auth/google', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ credential, clientGeo })
-        });
-        const text = await res.text();
-        const data = text ? JSON.parse(text) : null;
-        if (data && data.success && data.token) {
-          jwtConfiguredToken = data.token;
-          if (data.user && data.user.id) {
-            decoded.backendId = data.user.id;
-          }
-        }
-      } catch (err) {
-        console.warn('Backend google auth failed, continuing with client-side session', err);
+      const res = await fetch('/api/auth/google', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ credential, clientGeo })
+      });
+      const text = await res.text();
+      let data: any = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = null;
       }
 
-      const userId = decoded.backendId || `g_${decoded.sub?.substring(0, 8) || Math.random().toString(36).substring(2,10)}`;
-      const authUser: User = { 
-        uid: userId, 
-        email: decoded.email, 
-        displayName: decoded.name || decoded.given_name || 'Google User'
+      if (!res.ok || !data || !data.success || !data.token) {
+        throw new Error(data?.message || data?.error || 'Google authentication could not be verified by the server. Please try again.');
+      }
+
+      const backendUser = data.user || {};
+      const userId = backendUser.id || `g_${decoded.sub?.substring(0, 8) || Math.random().toString(36).substring(2, 10)}`;
+      const authUser: User = {
+        uid: userId,
+        email: backendUser.email || decoded.email,
+        displayName: [backendUser.firstName, backendUser.surname].filter(Boolean).join(' ') || decoded.name || decoded.given_name || 'Google User'
       } as any;
-      
-      const authProfile: UserProfile = { 
-        uid: userId, 
-        email: decoded.email, 
-        firstName: decoded.given_name || '',
-        surname: decoded.family_name || '',
-        role: 'user'
+
+      const authProfile: UserProfile = {
+        uid: userId,
+        email: backendUser.email || decoded.email,
+        firstName: backendUser.firstName || decoded.given_name || '',
+        surname: backendUser.surname || decoded.family_name || '',
+        address: backendUser.address || '',
+        city: backendUser.city || '',
+        stateLocation: backendUser.stateLocation || '',
+        lga: backendUser.lga || '',
+        phone: backendUser.phone || '',
+        role: backendUser.role || 'user',
+        emailVerified: backendUser.emailVerified ?? true
       };
-      
-      setSession(jwtConfiguredToken, authUser, authProfile);
+
+      setSession(data.token, authUser, authProfile);
     } catch (err: any) {
       console.error('Google Sign-In caught error:', err);
       throw new Error(err.message || 'Google Sign-In failed');

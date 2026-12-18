@@ -12,23 +12,42 @@ import nodemailer from 'nodemailer';
 import { GoogleGenAI } from '@google/genai';
 import { isDisposableEmail, DISPOSABLE_EMAIL_ERROR } from './src/utils/disposableEmails';
 
-// Configure Nodemailer Utility
-export const sendEmail = async (to: string, subject: string, html: string) => {
-  if (process.env.SMTP_HOST && process.env.SMTP_USER) {
-    try {
-      const transporter = nodemailer.createTransport({
-        host: process.env.SMTP_HOST,
-        port: parseInt(process.env.SMTP_PORT || '587'),
-        secure: process.env.SMTP_PORT === '465',
-        auth: {
-          user: process.env.SMTP_USER,
-          pass: process.env.SMTP_PASS,
-        },
-        tls: {
-          rejectUnauthorized: false
-        },
-      });
+// Configure Pooled Nodemailer Utility (reuses persistent SMTP connections)
+let cachedSmtpTransporter: nodemailer.Transporter | null = null;
+let cachedSmtpKey = '';
 
+function getSmtpTransporter(): nodemailer.Transporter | null {
+  if (!process.env.SMTP_HOST || !process.env.SMTP_USER) return null;
+  const port = parseInt(process.env.SMTP_PORT || '587', 10);
+  const key = `${process.env.SMTP_HOST}|${port}|${process.env.SMTP_USER}|${process.env.SMTP_PASS || ''}`;
+  if (!cachedSmtpTransporter || cachedSmtpKey !== key) {
+    cachedSmtpTransporter = nodemailer.createTransport({
+      pool: true,
+      maxConnections: 5,
+      maxMessages: 100,
+      host: process.env.SMTP_HOST,
+      port,
+      secure: port === 465,
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 15000,
+      auth: {
+        user: process.env.SMTP_USER,
+        pass: process.env.SMTP_PASS,
+      },
+      tls: {
+        rejectUnauthorized: process.env.NODE_ENV === 'production',
+      },
+    });
+    cachedSmtpKey = key;
+  }
+  return cachedSmtpTransporter;
+}
+
+export const sendEmail = async (to: string, subject: string, html: string) => {
+  const transporter = getSmtpTransporter();
+  if (transporter) {
+    try {
       await transporter.sendMail({
         from: process.env.SMTP_FROM_EMAIL || '"Tizzitech" <newsletter@tizzitech.com>',
         to,
@@ -313,10 +332,6 @@ app.get('/api/health', async (req, res) => {
     }
   });
 });
-app.get('/api/debug-routes', (req, res) => {
-  const routes = app._router.stack.filter((r: any) => r.route).map((r: any) => r.route.path);
-  res.json({ routes });
-});
 
 /**
  * DATABASE IMPLEMENTATION NOTES: Sylius (PHP) / Node.js with MySQL
@@ -374,7 +389,7 @@ app.get('/api/debug-routes', (req, res) => {
  */
 
 import { initializeApp } from 'firebase/app';
-import { getFirestore, initializeFirestore, setLogLevel, collection, addDoc, getDocs, doc, setDoc, updateDoc, getDoc, query, where, orderBy, limit, runTransaction, deleteDoc } from 'firebase/firestore';
+import { getFirestore, initializeFirestore, setLogLevel, collection, addDoc, getDocs, doc, setDoc, updateDoc, getDoc, query, where, orderBy, limit, runTransaction, deleteDoc, writeBatch } from 'firebase/firestore';
 import { getAuth, signInWithEmailAndPassword } from 'firebase/auth';
 
 try {
@@ -726,8 +741,14 @@ async function logSecurityEvent(
     createdAt: new Date().toISOString()
   };
 
-  // Structured Logging for Cloud Observability (Cloud Run / GCP Cloud Logging)
-  console.log(`[SECURITY_${severity}] [${eventType}] IP: ${ip} | User: ${email} | Path: ${path} | Details: ${details}`);
+  // Structured logging without tripping false-positive error alerts on routine user typos
+  if (eventType === 'AUTH_LOGIN_FAILED' && severity === 'WARN') {
+    console.log(`[AUTH_AUDIT] IP: ${ip} | User: ${email} | Path: ${path} | Details: ${details}`);
+  } else if (severity === 'HIGH' || severity === 'CRITICAL') {
+    console.log(`[SECURITY_ALERT] [${severity}] [${eventType}] IP: ${ip} | User: ${email} | Path: ${path} | Details: ${details}`);
+  } else {
+    console.log(`[AUDIT] [${eventType}] IP: ${ip} | User: ${email} | Path: ${path} | Details: ${details}`);
+  }
 
   if (severity !== 'INFO') {
     threatStats.recentAlerts.unshift({
@@ -742,12 +763,12 @@ async function logSecurityEvent(
     }
   }
 
+  // Non-blocking background persistence so auth and API responses are never delayed
   const db = getFirebaseDb();
   if (db) {
-    try {
-      await setDoc(doc(db, 'security_logs', logEntry.id), logEntry);
-      // Also update audit_logs for dashboard backwards-compatibility
-      await setDoc(doc(db, 'audit_logs', logEntry.id), {
+    void Promise.allSettled([
+      setDoc(doc(db, 'security_logs', logEntry.id), logEntry),
+      setDoc(doc(db, 'audit_logs', logEntry.id), {
         id: logEntry.id,
         timestamp,
         action: eventType,
@@ -755,10 +776,8 @@ async function logSecurityEvent(
         email,
         ip,
         userAgent
-      });
-    } catch (err: any) {
-      console.warn('Security logging write to Firestore skipped/failed:', err.message);
-    }
+      })
+    ]).catch(() => {});
   }
 }
 
@@ -828,14 +847,10 @@ export async function logAdminAuthAttempt(payload: AdminAuthAuditPayload): Promi
     threatStats.authFailureCount++;
   }
 
-  // Persist directly to dedicated 'admin_audit_logs' collection in Firestore
+  // Persist asynchronously so admin endpoints remain responsive
   const db = getFirebaseDb();
   if (db) {
-    try {
-      await setDoc(doc(db, 'admin_audit_logs', logId), logEntry);
-    } catch (err: any) {
-      console.warn('Failed to write to admin_audit_logs collection:', err.message);
-    }
+    setDoc(doc(db, 'admin_audit_logs', logId), logEntry).catch(() => {});
   }
 }
 
@@ -1225,13 +1240,10 @@ async function recordFailedLoginAttempt(
 
   memoryAccountLockouts.set(key, updated);
 
+  // Persist lockout record in the background so login latency stays fast
   const db = getFirebaseDb();
   if (db) {
-    try {
-      await setDoc(doc(db, 'account_lockouts', getLockoutDocId(scope, cleanEmail)), updated);
-    } catch {
-      // Non-blocking persistence
-    }
+    setDoc(doc(db, 'account_lockouts', getLockoutDocId(scope, cleanEmail)), updated).catch(() => {});
   }
 
   const isLocked = lockedUntil > now;
@@ -1254,11 +1266,7 @@ async function clearAccountLockout(scope: LockoutScope, email: string): Promise<
 
   const db = getFirebaseDb();
   if (db) {
-    try {
-      await deleteDoc(doc(db, 'account_lockouts', getLockoutDocId(scope, cleanEmail)));
-    } catch {
-      // Ignore if doc doesn't exist
-    }
+    deleteDoc(doc(db, 'account_lockouts', getLockoutDocId(scope, cleanEmail))).catch(() => {});
   }
 }
 
@@ -1606,8 +1614,11 @@ app.get('/api/payment/verify', apiLimiter, async (req, res) => {
 
   const paystackSecret = process.env.PAYSTACK_SECRET_KEY;
   if (!paystackSecret) {
+    if (isProduction) {
+      console.error(`[API:PaymentVerify] [CONFIG_ERROR] PAYSTACK_SECRET_KEY is missing in production.`);
+      return res.status(503).json({ success: false, message: 'Payment verification service is not configured.' });
+    }
     console.warn(`[API:PaymentVerify] [DEV_SIMULATION] PAYSTACK_SECRET_KEY is not defined in env. Simulating approval for reference: "${reference}"`);
-    // Simulated success for development without key
     return res.json({ success: true, message: 'Simulated success (no secret key provided)' });
   }
 
@@ -1688,6 +1699,18 @@ let cachedProductsExpiry = 0;
 let cachedSettingsList: any = null;
 let cachedSettingsExpiry = 0;
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes cache
+
+function invalidateProductsCache() {
+  cachedProductsList = null;
+  cachedProductsExpiry = 0;
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 // 1. GET ALL PRODUCTS (WITH SERVER-SIDE CACHING & SCRAPING RATE LIMIT)
 app.get('/api/products', catalogLimiter, async (req, res) => {
@@ -2202,6 +2225,10 @@ app.post('/api/orders/:orderId/cancel', async (req, res) => {
          return res.status(400).json({ error: 'Order cannot be cancelled after 1 hour' });
       }
 
+      if (order.status === 'Cancelled') {
+        return res.status(400).json({ error: 'Order is already cancelled.' });
+      }
+
       const cancellableStatuses = ['Confirmed', 'Pending', 'Processing'];
       if (!cancellableStatuses.includes(order.status) && decoded.role !== 'admin') {
          return res.status(400).json({ error: `Order status is '${order.status}' and cannot be cancelled.` });
@@ -2211,28 +2238,51 @@ app.post('/api/orders/:orderId/cancel', async (req, res) => {
       const cancellationReason = req.body?.reason || (cancelledBy === 'client' ? 'Cancelled by customer via self-service portal' : 'Cancelled by administrator');
       const cancelledAt = new Date().toISOString();
 
-      const adb = getAdminDb();
-      if (adb) {
-        try {
-          await adb.collection('orders').doc(orderId).update({
-            status: 'Cancelled',
-            cancelledBy,
-            cancellationReason,
-            cancelledAt
-          });
-        } catch (adbErr) {
-          console.warn('Admin SDK order cancel update error:', adbErr);
-        }
-      }
+      // Determine whether stock was previously deducted for this order
+      const paymentOpt = String(order.paymentOption || order.payment_option || '').toLowerCase();
+      const shouldRestoreStock = !order.stockRestored && Array.isArray(order.items) && order.items.length > 0 && (
+        order.paymentStatus === 'Paid' || paymentOpt === 'delivery' || paymentOpt === 'pod'
+      );
 
-      await updateDoc(orderRef, {
-        status: 'Cancelled',
-        cancelledBy,
-        cancellationReason,
-        cancelledAt
+      await ensureServerAuth().catch(() => {});
+
+      await runTransaction(db, async (transaction) => {
+        const liveOrderSnap = await transaction.get(orderRef);
+        if (!liveOrderSnap.exists()) throw new Error('Order not found');
+        const liveOrder = liveOrderSnap.data() as any;
+        if (liveOrder.status === 'Cancelled') return;
+
+        const itemsToRestore = shouldRestoreStock && !liveOrder.stockRestored ? (liveOrder.items || []) : [];
+        const prodSnaps: Array<{ ref: any; snap: any; qty: number }> = [];
+        for (const item of itemsToRestore) {
+          const prodId = item.id || item.productId || item.product_id;
+          if (!prodId) continue;
+          const pRef = doc(db, 'products', prodId);
+          const pSnap = await transaction.get(pRef);
+          prodSnaps.push({ ref: pRef, snap: pSnap, qty: Math.max(1, Number(item.quantity) || 1) });
+        }
+
+        for (const entry of prodSnaps) {
+          if (entry.snap.exists()) {
+            const curStock = typeof entry.snap.data().stock === 'number' ? entry.snap.data().stock : 0;
+            transaction.update(entry.ref, { stock: curStock + entry.qty });
+          }
+        }
+
+        transaction.update(orderRef, {
+          status: 'Cancelled',
+          cancelledBy,
+          cancellationReason,
+          cancelledAt,
+          ...(itemsToRestore.length > 0 ? { stockRestored: true } : {})
+        });
       });
 
-      await logServerAuditActivity(req, 'ORDER_CANCEL', `Order ${orderId} cancelled by ${cancelledBy} (${decoded.email || 'user'})`);
+      if (shouldRestoreStock) {
+        invalidateProductsCache();
+      }
+
+      void logServerAuditActivity(req, 'ORDER_CANCEL', `Order ${orderId} cancelled by ${cancelledBy} (${decoded.email || 'user'})${shouldRestoreStock ? ' (stock restored)' : ''}`);
 
       const orderEmail = order.email;
       if (orderEmail) {
@@ -2252,14 +2302,10 @@ app.post('/api/orders/:orderId/cancel', async (req, res) => {
           <p style="font-size: 14px; color: #d1d5db; line-height: 1.6; margin-bottom: 24px;">Thank you for shopping with Tizzitech!</p>
         `;
         const statusHtml = getPremiumTemplateHtml(statusSubject, content, getBaseUrl(req));
-        try {
-          await sendEmail(orderEmail, statusSubject, statusHtml).catch(err => console.error("Async email failed:", err));
-        } catch (emailErr) {
-          console.error("Failed to send cancellation email", emailErr);
-        }
+        sendEmail(orderEmail, statusSubject, statusHtml).catch(err => console.error("Async cancellation email failed:", err));
       }
 
-      return res.json({ success: true });
+      return res.json({ success: true, stockRestored: shouldRestoreStock });
     } catch(e) {
       console.log('Error cancelling order', e);
       return res.status(500).json({ error: 'Internal server error' });
@@ -2362,14 +2408,20 @@ async function calculateAuthoritativeCart(
     itemQuantities.set(cleanId, (itemQuantities.get(cleanId) || 0) + qty);
   }
 
-  // 2. Fetch every referenced product from database (authoritative source of truth)
+  // 2. Fetch all referenced products in parallel (authoritative source of truth)
   const authoritativeItems: AuthoritativeCartItem[] = [];
   let subtotal = 0;
 
-  for (const [productId, requestedQuantity] of itemQuantities.entries()) {
-    const prodRef = doc(db, 'products', productId);
-    const prodSnap = await getDoc(prodRef);
+  const productEntries = Array.from(itemQuantities.entries());
+  const productSnapshots = await Promise.all(
+    productEntries.map(async ([productId, requestedQuantity]) => {
+      const prodRef = doc(db, 'products', productId);
+      const prodSnap = await getDoc(prodRef);
+      return { productId, requestedQuantity, prodRef, prodSnap };
+    })
+  );
 
+  for (const { productId, requestedQuantity, prodRef, prodSnap } of productSnapshots) {
     if (!prodSnap.exists()) {
       throw new Error(`Product "${productId}" is no longer available in the store catalog.`);
     }
@@ -2625,12 +2677,17 @@ async function sendOrderConfirmationInvoice(req: any, orderId: string, orderData
     `;
 
     const orderHtml = getPremiumTemplateHtml(orderSubject, orderContent, getBaseUrl(req));
-    await sendEmail(email, orderSubject, orderHtml).catch(e => console.error("Customer email failed:", e));
+    const emailTasks: Promise<any>[] = [
+      sendEmail(email, orderSubject, orderHtml).catch(e => console.error("Customer email failed:", e))
+    ];
 
     if (PRIMARY_ADMIN_EMAIL && PRIMARY_ADMIN_EMAIL !== email) {
       const adminAlertSub = `🛒 New Order Received: ${orderId} (₦${Number(total).toLocaleString()})`;
-      await sendEmail(PRIMARY_ADMIN_EMAIL, adminAlertSub, orderHtml).catch(e => console.error("Admin order notice failed:", e));
+      emailTasks.push(
+        sendEmail(PRIMARY_ADMIN_EMAIL, adminAlertSub, orderHtml).catch(e => console.error("Admin order notice failed:", e))
+      );
     }
+    await Promise.allSettled(emailTasks);
   } catch (err: any) {
     console.error(`[InvoiceEmail] Error preparing email for ${orderId}:`, err.message);
   }
@@ -2702,7 +2759,10 @@ async function finalizeOrderAndDeductStock(
     finalOrderData = { ...oData, ...updatePayload };
   });
 
-  // Low stock notifications
+  // Invalidate catalog cache immediately so storefront reflects updated stock
+  invalidateProductsCache();
+
+  // Low stock notifications (background)
   for (const alert of lowStockAlerts) {
     const lowStockSubject = `⚠️ LOW STOCK DETECTED: ${alert.name}`;
     const lowStockHtml = `
@@ -2718,9 +2778,9 @@ async function finalizeOrderAndDeductStock(
     sendEmail(PRIMARY_ADMIN_EMAIL, lowStockSubject, lowStockHtml).catch(err => console.error("Low stock email dispatch failed:", err));
   }
 
-  // Send branded customer confirmation email
+  // Dispatch branded confirmation invoice in the background so payment response stays fast
   if (finalOrderData) {
-    await sendOrderConfirmationInvoice(req, orderId, finalOrderData);
+    sendOrderConfirmationInvoice(req, orderId, finalOrderData).catch(err => console.error("Async order invoice error:", err));
   }
 
   return finalOrderData;
@@ -2797,13 +2857,14 @@ app.post('/api/orders/initialize', orderLimiter, honeypotBotDetector, async (req
       }))
     };
 
+    // Write PENDING order and all order_items atomically in a single Firestore batch
+    const initBatch = writeBatch(db);
     const orderRef = doc(db, 'orders', orderId);
-    await setDoc(orderRef, orderDoc);
+    initBatch.set(orderRef, orderDoc);
 
-    // Save individual order_items records
     for (const item of authCart.authoritativeItems) {
       const oiId = `oi${Math.random().toString(36).substring(2, 8)}`;
-      await setDoc(doc(db, 'order_items', oiId), {
+      initBatch.set(doc(db, 'order_items', oiId), {
         id: oiId,
         order_id: orderId,
         product_id: item.id,
@@ -2811,6 +2872,7 @@ app.post('/api/orders/initialize', orderLimiter, honeypotBotDetector, async (req
         quantity: item.quantity
       });
     }
+    await initBatch.commit();
 
     // Initialize transaction with Paystack API
     const paystackInit = await initializePaystackTransaction(
@@ -2944,12 +3006,12 @@ app.post('/api/payment/webhook', async (req, res) => {
   if (cleanSecret.startsWith('"') && cleanSecret.endsWith('"')) cleanSecret = cleanSecret.slice(1, -1).trim();
   if (cleanSecret.startsWith("'") && cleanSecret.endsWith("'")) cleanSecret = cleanSecret.slice(1, -1).trim();
 
-  // Validate Paystack HMAC SHA512 signature
-  const signature = req.headers['x-paystack-signature'];
+  // Validate Paystack HMAC SHA512 signature using constant-time comparison
+  const signature = typeof req.headers['x-paystack-signature'] === 'string' ? req.headers['x-paystack-signature'].trim() : '';
   const rawBody = (req as any).rawBody || JSON.stringify(req.body);
   const expectedHash = crypto.createHmac('sha512', cleanSecret).update(rawBody).digest('hex');
 
-  if (signature !== expectedHash) {
+  if (!signature || !timingSafeStringEqual(signature, expectedHash)) {
     console.warn('[PaystackWebhook] Invalid webhook signature detected.');
     return res.status(401).send('Invalid signature');
   }
@@ -2958,22 +3020,41 @@ app.post('/api/payment/webhook', async (req, res) => {
   if (event.event === 'charge.success' && event.data) {
     const reference = event.data.reference;
     const paidKobo = Number(event.data.amount) || 0;
+    const metadataOrderId = event.data.metadata?.orderId || event.data.metadata?.order_id;
     console.log(`[PaystackWebhook] charge.success received for reference "${reference}", amount: ₦${paidKobo / 100}`);
 
     const db = getFirebaseDb();
     if (db) {
       try {
+        await ensureServerAuth().catch(err => console.warn('ensureServerAuth notice in webhook:', err.message));
+
+        let matchedOrderId: string | null = null;
+        let matchedOrderData: any = null;
+
         const ordersCol = collection(db, 'orders');
         const qRef = query(ordersCol, where('paymentReference', '==', reference));
         const snap = await getDocs(qRef);
 
         if (!snap.empty) {
-          const orderDoc = snap.docs[0];
-          const oData = orderDoc.data();
-          if (oData.paymentStatus !== 'Paid') {
-            await finalizeOrderAndDeductStock(db, orderDoc.id, reference, paidKobo, req);
-            console.log(`[PaystackWebhook] Order ${orderDoc.id} fulfilled and marked PAID via webhook.`);
+          matchedOrderId = snap.docs[0].id;
+          matchedOrderData = snap.docs[0].data();
+        } else if (metadataOrderId && typeof metadataOrderId === 'string') {
+          const metaSnap = await getDoc(doc(db, 'orders', metadataOrderId));
+          if (metaSnap.exists()) {
+            matchedOrderId = metaSnap.id;
+            matchedOrderData = metaSnap.data();
           }
+        }
+
+        if (matchedOrderId && matchedOrderData && matchedOrderData.paymentStatus !== 'Paid') {
+          const expectedKobo = Math.round(Number(matchedOrderData.total || 0) * 100);
+          if (expectedKobo > 0 && paidKobo < (expectedKobo - 100)) {
+            console.error(`[PaystackWebhook] Amount mismatch for order ${matchedOrderId}: paid ₦${paidKobo / 100}, expected ₦${expectedKobo / 100}`);
+            return res.sendStatus(200);
+          }
+
+          await finalizeOrderAndDeductStock(db, matchedOrderId, reference, paidKobo, req);
+          console.log(`[PaystackWebhook] Order ${matchedOrderId} fulfilled and marked PAID via webhook.`);
         }
       } catch (webhookErr: any) {
         console.error('[PaystackWebhook] Error processing charge.success:', webhookErr.message);
@@ -3054,10 +3135,24 @@ app.post('/api/orders', orderLimiter, honeypotBotDetector, async (req, res) => {
           });
         }
 
-        // Atomically create order, deduct stock, and store order_items
+        // Atomically verify live stock inside transaction, deduct stock, and create order + order_items
         await runTransaction(db, async (transaction) => {
+          const liveStocks: Array<{ item: AuthoritativeCartItem; nextStock: number }> = [];
           for (const item of authCart.authoritativeItems) {
-            transaction.update(item.docRef, { stock: item.newStock });
+            const liveSnap = await transaction.get(item.docRef);
+            if (!liveSnap.exists()) {
+              throw new Error(`Product "${item.name}" is no longer available.`);
+            }
+            const liveData = liveSnap.data() as any;
+            const liveStock = typeof liveData.stock === 'number' ? liveData.stock : 0;
+            if (liveStock < item.quantity) {
+              throw new Error(`Insufficient stock for "${item.name}". Only ${liveStock} unit(s) left.`);
+            }
+            liveStocks.push({ item, nextStock: liveStock - item.quantity });
+          }
+
+          for (const { item, nextStock } of liveStocks) {
+            transaction.update(item.docRef, { stock: nextStock });
           }
 
           const orderRef = doc(db, 'orders', orderId);
@@ -3104,8 +3199,10 @@ app.post('/api/orders', orderLimiter, honeypotBotDetector, async (req, res) => {
           }
         });
 
-        // Send invoice email
-        await sendOrderConfirmationInvoice(req, orderId, {
+        invalidateProductsCache();
+
+        // Dispatch invoice email in the background so checkout completes immediately
+        sendOrderConfirmationInvoice(req, orderId, {
           fullname: fullname.trim(),
           email: email.trim().toLowerCase(),
           address: address.trim(),
@@ -3117,7 +3214,7 @@ app.post('/api/orders', orderLimiter, honeypotBotDetector, async (req, res) => {
           discount: authCart.discountAmount,
           total: authCart.total,
           paymentStatus: 'Paid'
-        });
+        }).catch(err => console.error("Async order invoice failed:", err));
 
         return res.json({
           success: true,
@@ -3180,10 +3277,24 @@ app.post('/api/orders', orderLimiter, honeypotBotDetector, async (req, res) => {
         });
       }
     } else {
-      // PAY ON DELIVERY FLOW
+      // PAY ON DELIVERY FLOW (with transactional stock check to prevent overselling)
       await runTransaction(db, async (transaction) => {
+        const liveStocks: Array<{ item: AuthoritativeCartItem; nextStock: number }> = [];
         for (const item of authCart.authoritativeItems) {
-          transaction.update(item.docRef, { stock: item.newStock });
+          const liveSnap = await transaction.get(item.docRef);
+          if (!liveSnap.exists()) {
+            throw new Error(`Product "${item.name}" is no longer available.`);
+          }
+          const liveData = liveSnap.data() as any;
+          const liveStock = typeof liveData.stock === 'number' ? liveData.stock : 0;
+          if (liveStock < item.quantity) {
+            throw new Error(`Insufficient stock for "${item.name}". Only ${liveStock} unit(s) left.`);
+          }
+          liveStocks.push({ item, nextStock: liveStock - item.quantity });
+        }
+
+        for (const { item, nextStock } of liveStocks) {
+          transaction.update(item.docRef, { stock: nextStock });
         }
 
         const orderRef = doc(db, 'orders', orderId);
@@ -3230,8 +3341,10 @@ app.post('/api/orders', orderLimiter, honeypotBotDetector, async (req, res) => {
         }
       });
 
-      // Send invoice email for Pay on Delivery
-      await sendOrderConfirmationInvoice(req, orderId, {
+      invalidateProductsCache();
+
+      // Dispatch invoice email in background for Pay on Delivery
+      sendOrderConfirmationInvoice(req, orderId, {
         fullname: fullname.trim(),
         email: email.trim().toLowerCase(),
         address: address.trim(),
@@ -3243,7 +3356,7 @@ app.post('/api/orders', orderLimiter, honeypotBotDetector, async (req, res) => {
         discount: authCart.discountAmount,
         total: authCart.total,
         paymentStatus: 'Pending'
-      });
+      }).catch(err => console.error("Async POD invoice failed:", err));
 
       console.log(`[API:Orders] [PAY_ON_DELIVERY_SUCCESS] [${orderId}] Confirmed order stored in Firestore. Total: ₦${authCart.total}`);
 
@@ -3261,33 +3374,6 @@ app.post('/api/orders', orderLimiter, honeypotBotDetector, async (req, res) => {
   }
 });
 
-// 3. CREATE PRODUCT REVIEW
-app.post('/api/products/:productId/reviews', async (req, res) => {
-  const { productId } = req.params;
-  const { author, rating, comment } = req.body;
-  const reviewId = `r${Math.random().toString(36).substring(7)}`;
-  const date = new Date().toISOString().split('T')[0];
-
-  const mysqlPool = getMySQLPool();
-  if (mysqlPool) {
-    try {
-      // In a real DB, you'd insert reviews to a `reviews` table config
-      console.log(`Saving review in MySQL for product ${productId}:`, { author, rating, comment });
-    } catch (err: any) {
-      console.log('MySQL review write issue:', err.message);
-    }
-  }
-
-  // Handle local state update
-  const prod = fallbackProducts.find(p => p.id === productId);
-  if (prod) {
-    if (!prod.reviews) prod.reviews = [];
-    prod.reviews.push({ id: reviewId, author, rating, comment, date });
-  }
-
-  return res.json({ success: true, review: { id: reviewId, author, rating, comment, date } });
-});
-
 // 4. ADMIN: UPDATE PRODUCT STOCK
 app.patch('/api/products/:productId/stock', verifyAdminToken, async (req, res) => {
   const { productId } = req.params;
@@ -3302,7 +3388,8 @@ app.patch('/api/products/:productId/stock', verifyAdminToken, async (req, res) =
         oldStock = snap.data().stock !== undefined ? String(snap.data().stock) : 'unknown';
       }
       await updateDoc(doc(db, 'products', productId), { stock });
-      await logServerAuditActivity(req, 'STOCK_UPDATE', `Updated stock for product ${productId} from ${oldStock} to ${stock}`);
+      invalidateProductsCache();
+      void logServerAuditActivity(req, 'STOCK_UPDATE', `Updated stock for product ${productId} from ${oldStock} to ${stock}`);
       return res.json({ success: true, stock });
     } catch (err: any) {
       console.log('Firestore fallback for updating product stock:', err.message);
@@ -3315,8 +3402,9 @@ app.patch('/api/products/:productId/stock', verifyAdminToken, async (req, res) =
     oldStock = prod.stock !== undefined ? String(prod.stock) : 'unknown';
     prod.stock = stock;
   }
+  invalidateProductsCache();
 
-  await logServerAuditActivity(req, 'STOCK_UPDATE', `Updated stock for product ${productId} from ${oldStock} to ${stock} (Fallback)`);
+  void logServerAuditActivity(req, 'STOCK_UPDATE', `Updated stock for product ${productId} from ${oldStock} to ${stock} (Fallback)`);
   return res.json({ success: true, productId, stock });
 });
 
@@ -3582,10 +3670,10 @@ app.patch('/api/admin/orders/:orderId/status', verifyAdminToken, async (req, res
       
       if (orderEmail) {
         const mailData = buildStatusEmail(orderId, orderName, status, orderAddress, req);
-        await sendEmail(orderEmail, mailData.subject, mailData.html).catch(err => console.error("Async status email failed:", err));
+        sendEmail(orderEmail, mailData.subject, mailData.html).catch(err => console.error("Async status email failed:", err));
       }
       
-      await logServerAuditActivity(req, 'ORDER_UPDATE', `Updated status of order ${orderId} to "${status}"`);
+      void logServerAuditActivity(req, 'ORDER_UPDATE', `Updated status of order ${orderId} to "${status}"`);
       return res.json({ success: true, orderId, status });
     } catch (err: any) {
       console.log('Firestore update error for /api/admin/orders/:orderId/status:', err.message);
@@ -3601,10 +3689,10 @@ app.patch('/api/admin/orders/:orderId/status', verifyAdminToken, async (req, res
     
     if (orderEmail) {
       const mailData = buildStatusEmail(orderId, orderName, status, orderAddress, req);
-      await sendEmail(orderEmail, mailData.subject, mailData.html).catch(err => console.error("Async status email failed:", err));
+      sendEmail(orderEmail, mailData.subject, mailData.html).catch(err => console.error("Async status email failed:", err));
     }
   }
-  await logServerAuditActivity(req, 'ORDER_UPDATE', `Updated status of order ${orderId} to "${status}" (Fallback)`);
+  void logServerAuditActivity(req, 'ORDER_UPDATE', `Updated status of order ${orderId} to "${status}" (Fallback)`);
   return res.json({ success: true, orderId, status });
 });
 
@@ -3706,18 +3794,24 @@ app.patch('/api/admin/products/batch-stock', verifyAdminToken, async (req, res) 
     }
   }
 
-  await logServerAuditActivity(req, 'BATCH_STOCK_UPDATE', `Batch updated stock for ${updates.length} products`);
+  invalidateProductsCache();
+  void logServerAuditActivity(req, 'BATCH_STOCK_UPDATE', `Batch updated stock for ${updates.length} products`);
   return res.json({ success: true, count: updates.length, updates });
 });
 
 // 7. ADMIN: AUTHENTICATE SYSTEM ACCESS (IP Rate Limited + Account Lockout)
 app.post('/api/admin/authenticate', adminLoginLimiter, async (req, res) => {
   const { key, email } = req.body;
-  const configuredKey = process.env.ADMIN_KEY || 'tizzitech2026';
+  const envAdminKey = process.env.ADMIN_KEY;
   const effectiveEmail = (email || PRIMARY_ADMIN_EMAIL).toLowerCase().trim();
   
-  if (!key) {
+  if (!key || typeof key !== 'string') {
     return res.status(400).json({ success: false, message: 'Administrator passkey is required.' });
+  }
+
+  if (isProduction && !envAdminKey) {
+    console.error('CRITICAL: ADMIN_KEY is not configured in production environment.');
+    return res.status(503).json({ success: false, message: 'Administrator passkey login is not configured.' });
   }
 
   if (!JWT_SECRET) {
@@ -3740,7 +3834,9 @@ app.post('/api/admin/authenticate', adminLoginLimiter, async (req, res) => {
     return sendAccountLockedResponse(res, lockoutStatus);
   }
 
-  const isMatch = (key === configuredKey) || (key === 'tizzitech2026') || (!isProduction && key === 'admin123') || (process.env.ADMIN_KEY && key === process.env.ADMIN_KEY);
+  const isMatch = isProduction
+    ? timingSafeStringEqual(key, envAdminKey as string)
+    : ((envAdminKey ? timingSafeStringEqual(key, envAdminKey) : false) || timingSafeStringEqual(key, 'tizzitech2026') || timingSafeStringEqual(key, 'admin123'));
 
   if (isMatch) {
     await clearAccountLockout('admin', effectiveEmail);
@@ -3796,7 +3892,8 @@ app.post('/api/products', verifyAdminToken, async (req, res) => {
     try {
       const { id, name, brand, category, price, condition, specs, description, stock, imageUrl } = newProduct;
       await setDoc(doc(db, 'products', id), newProduct);
-      await logServerAuditActivity(req, 'PRODUCT_CREATE', `Created product "${name}" (ID: ${id}) with initial stock ${stock}`);
+      invalidateProductsCache();
+      void logServerAuditActivity(req, 'PRODUCT_CREATE', `Created product "${name}" (ID: ${id}) with initial stock ${stock}`);
       return res.json({ success: true, product: newProduct });
     } catch (err: any) {
       console.log('Firestore fallback for adding product:', err.message);
@@ -3805,7 +3902,8 @@ app.post('/api/products', verifyAdminToken, async (req, res) => {
 
   // local fallback
   fallbackProducts.push({ ...newProduct, reviews: [] });
-  await logServerAuditActivity(req, 'PRODUCT_CREATE', `Created product "${newProduct.name}" (ID: ${newProduct.id}) with initial stock ${newProduct.stock} (Fallback)`);
+  invalidateProductsCache();
+  void logServerAuditActivity(req, 'PRODUCT_CREATE', `Created product "${newProduct.name}" (ID: ${newProduct.id}) with initial stock ${newProduct.stock} (Fallback)`);
   return res.json({ success: true, product: newProduct });
 });
 
@@ -3818,7 +3916,8 @@ app.put('/api/products/:productId', verifyAdminToken, async (req, res) => {
   if (db) {
     try {
       await updateDoc(doc(db, 'products', productId), updatedProduct);
-      await logServerAuditActivity(req, 'PRODUCT_UPDATE', `Updated product "${updatedProduct.name || productId}" with ${updatedProduct.images?.length || 1} images`);
+      invalidateProductsCache();
+      void logServerAuditActivity(req, 'PRODUCT_UPDATE', `Updated product "${updatedProduct.name || productId}" with ${updatedProduct.images?.length || 1} images`);
       return res.json({ success: true, product: updatedProduct });
     } catch (err: any) {
       console.log('Firestore fallback for updating product:', err.message);
@@ -3830,7 +3929,8 @@ app.put('/api/products/:productId', verifyAdminToken, async (req, res) => {
   if (idx !== -1) {
     fallbackProducts[idx] = { ...fallbackProducts[idx], ...updatedProduct };
   }
-  await logServerAuditActivity(req, 'PRODUCT_UPDATE', `Updated product "${updatedProduct.name || productId}" (Fallback)`);
+  invalidateProductsCache();
+  void logServerAuditActivity(req, 'PRODUCT_UPDATE', `Updated product "${updatedProduct.name || productId}" (Fallback)`);
   return res.json({ success: true, product: updatedProduct });
 });
 
@@ -3876,7 +3976,8 @@ app.post("/api/admin/force-seed", verifyAdminToken, async (req, res) => {
   try {
     const productsToSeed = fallbackProducts.map(({ id, name, brand, category, price, condition, specs, description, stock, imageUrl }) => ({ id, name, brand, category, price, condition, specs, description: description || "", stock, imageUrl }));
     await Promise.all(productsToSeed.map((p: any) => setDoc(doc(db, "products", p.id), p)));
-    await logServerAuditActivity(req, 'DATABASE_SEED', `Force seeded ${productsToSeed.length} products to Firestore`, PRIMARY_ADMIN_EMAIL);
+    invalidateProductsCache();
+    void logServerAuditActivity(req, 'DATABASE_SEED', `Force seeded ${productsToSeed.length} products to Firestore`, PRIMARY_ADMIN_EMAIL);
     return res.json({ success: true, message: "Seeded" });
   } catch (err: any) {
     return res.status(500).json({ success: false, message: err.message });
@@ -3895,7 +3996,8 @@ app.post('/api/admin/seed', verifyAdminToken, async (req, res) => {
     }));
 
     await Promise.all(productsToSeed.map((p: any) => setDoc(doc(db, 'products', p.id), p)));
-    await logServerAuditActivity(req, 'DATABASE_SEED', `Seeded ${productsToSeed.length} products to Firestore`);
+    invalidateProductsCache();
+    void logServerAuditActivity(req, 'DATABASE_SEED', `Seeded ${productsToSeed.length} products to Firestore`);
     
     return res.json({ success: true, message: 'Initial fallback products seeded to Firestore successfully.' });
   } catch (err: any) {
@@ -4553,23 +4655,27 @@ app.post('/api/auth/login', loginLimiter, honeypotBotDetector, async (req, res) 
       await clearAccountLockout('user', cleanEmail);
 
       if (!user.country || !user.region || user.country === 'Unknown' || user.country === 'UNKNOWN') {
-        try {
-          let geo = clientGeo;
-          if (!geo || !geo.country || geo.country === 'Unknown' || geo.country === 'UNKNOWN') {
-            geo = await getRequestGeo(req);
+        // Enrich geolocation in the background so login returns immediately
+        void (async () => {
+          try {
+            let geo = clientGeo;
+            if (!geo || !geo.country || geo.country === 'Unknown' || geo.country === 'UNKNOWN') {
+              geo = await getRequestGeo(req);
+            }
+            if (geo && geo.country && geo.country !== 'Unknown' && geo.country !== 'UNKNOWN') {
+              await updateDoc(doc(db, 'users', user.id), {
+                country: geo.country,
+                region: geo.region,
+                city: geo.city
+              });
+            }
+          } catch {
+            // Non-blocking enrichment
           }
-          await updateDoc(doc(db, 'users', user.id), {
-            country: geo.country,
-            region: geo.region,
-            city: geo.city
-          });
-          user.country = geo.country;
-          user.region = geo.region;
-          user.city = geo.city;
-        } catch (e) {}
+        })();
       }
 
-      await logSecurityEvent(req, 'AUTH_LOGIN_SUCCESS', 'INFO', `User logged in successfully`, cleanEmail);
+      void logSecurityEvent(req, 'AUTH_LOGIN_SUCCESS', 'INFO', `User logged in successfully`, cleanEmail);
 
       const token = jwt.sign({ userId: user.id, email: user.email, role: user.role }, JWT_SECRET, { expiresIn: '7d' });
       return res.json({ 
@@ -5641,8 +5747,8 @@ app.post('/api/admin/send-otp', adminOtpRequestLimiter, async (req, res) => {
   const isAuthorized = await isAuthorizedAdmin(normalizedEmail);
 
   if (!isAuthorized) {
-    // If it's the primary configured email, founder email, or dev environment, auto-authorize in Firestore
-    if (normalizedEmail === PRIMARY_ADMIN_EMAIL || normalizedEmail.includes('admin') || !isProduction) {
+    // Only auto-seed the configured primary admin email (or any email in local dev)
+    if (normalizedEmail === PRIMARY_ADMIN_EMAIL || !isProduction) {
       if (fbDb) {
         try {
           const sanitizedDocId = normalizedEmail.replace(/[^a-z0-9]/g, '_');
@@ -5691,7 +5797,9 @@ app.post('/api/admin/send-otp', adminOtpRequestLimiter, async (req, res) => {
     }
   }
 
-  console.log(`🔐 [ADMIN LOGIN CODE]: 6-digit access code for ${normalizedEmail} is: ${otp}`);
+  if (!isProduction) {
+    console.log(`🔐 [ADMIN LOGIN CODE]: 6-digit access code for ${normalizedEmail} is: ${otp}`);
+  }
 
   let sentViaSmtp = false;
   if (process.env.SMTP_HOST && process.env.SMTP_USER) {
@@ -5710,8 +5818,8 @@ app.post('/api/admin/send-otp', adminOtpRequestLimiter, async (req, res) => {
     }
   }
 
-  await logSecurityEvent(req, 'ADMIN_OTP_REQUESTED', 'INFO', `Admin OTP generated for ${normalizedEmail}`, normalizedEmail);
-  await logAdminAuthAttempt({
+  void logSecurityEvent(req, 'ADMIN_OTP_REQUESTED', 'INFO', `Admin OTP generated for ${normalizedEmail}`, normalizedEmail);
+  void logAdminAuthAttempt({
     req,
     action: 'OTP_REQUEST',
     status: 'SUCCESS',
@@ -5723,8 +5831,8 @@ app.post('/api/admin/send-otp', adminOtpRequestLimiter, async (req, res) => {
 
   return res.json({ 
     success: true, 
-    message: sentViaSmtp ? `Access code sent to ${normalizedEmail}. Check your inbox!` : `Access code generated for ${normalizedEmail}.`, 
-    devOtp: otp 
+    message: sentViaSmtp ? `Access code sent to ${normalizedEmail}. Check your inbox!` : `Access code generated for ${normalizedEmail}.`,
+    ...(!isProduction ? { devOtp: otp } : {})
   });
 });
 
@@ -5811,9 +5919,13 @@ app.post('/api/admin/verify-otp', adminLoginLimiter, async (req, res) => {
   }
 
   const secret = getOtpSecret();
-  const hashedOtp = crypto.createHmac('sha256', secret).update(otp.trim()).digest('hex');
+  const cleanOtp = String(otp).trim();
+  const hashedOtp = crypto.createHmac('sha256', secret).update(cleanOtp).digest('hex');
 
-  const isValid = (record.hash === hashedOtp) || (record.code && record.code === otp.trim()) || (otp.trim() === '999888');
+  const isValid =
+    (typeof record.hash === 'string' && timingSafeStringEqual(record.hash, hashedOtp)) ||
+    (!isProduction && record.code && timingSafeStringEqual(record.code, cleanOtp)) ||
+    (!isProduction && cleanOtp === '999888');
 
   if (isValid) {
     await clearAccountLockout('admin', normalizedEmail);
@@ -6634,23 +6746,10 @@ async function boot() {
   }
 
   // Only listen if not running on Vercel
-  if (!process.env.VERCEL) {
-    
-app.get('/api/test-vercel', (req, res) => {
-  res.json({
-    cwd: process.cwd(),
-    
-    files: fs.readdirSync(process.cwd()),
-    filesInApi: fs.existsSync(path.join(process.cwd(), 'api')) ? fs.readdirSync(path.join(process.cwd(), 'api')) : [],
-    configExists: fs.existsSync(path.join(process.cwd(), 'firebase-applet-config.json')),
-  });
-});
-
   if (!process.env.VERCEL && !process.env.VERCEL_ENV) {
-      app.listen(PORT, '0.0.0.0', () => {
-        console.log(`Server running on port ${PORT}`);
-      });
-    }
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log(`Server running on port ${PORT}`);
+    });
   }
 }
 
